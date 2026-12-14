@@ -142,6 +142,20 @@ The seek bar context menu offers "Vorschlag übernehmen (vorherige Folge)";
 picking an entry copies it into the draft, where it can be moved and reported
 as usual. Suggestions never skip automatically.
 
+## Multiple markers, colours and offline queue
+
+- Every draft/suggestion is drawn with the colour of its segment type.
+- Several markers can exist at once; `F7` starts a new one after a complete
+  draft. Click a marker to make it active, drag its handles, or right-click
+  it to change the type, submit it, remove it (and remove all when there are
+  several).
+- Failed submissions are kept in `~/.cache/vlc-jumpskip/pending.json` and
+  shown as a solid coloured bar with a white dashed outline. The context menu
+  offers "Ausstehende Meldungen senden (N)".
+- "Medien-Daten bearbeiten…" lets you correct title, IMDb id, year, season and
+  episode; "Automatisch ergänzen" resolves through Cinemeta/TMDb. Saved
+  overrides apply to later loads and submissions.
+
 ## Settings
 
 Open the settings dialog with a right click on the seek bar and

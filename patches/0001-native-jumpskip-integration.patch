@@ -14,13 +14,14 @@
  libqt_plugin_la_LDFLAGS = $(AM_LDFLAGS) -rpath '$(guidir)'
  if HAVE_DARWIN
  libqt_plugin_la_LDFLAGS += -Wl,-framework,Cocoa
-@@ -124,6 +127,26 @@
+@@ -124,6 +127,27 @@
  	gui/qt/components/sout/profiles.hpp \
  	gui/qt/util/animators.cpp gui/qt/util/animators.hpp \
  	gui/qt/util/input_slider.cpp gui/qt/util/input_slider.hpp \
 +	gui/qt/util/jumpskip.cpp gui/qt/util/jumpskip.hpp \
 +	gui/qt/util/jumpskip_settings.cpp gui/qt/util/jumpskip_settings.hpp \
 +	gui/qt/util/jumpskipeditor.cpp gui/qt/util/jumpskipeditor.hpp \
++	gui/qt/util/jumpskipmedia.cpp gui/qt/util/jumpskipmedia.hpp \
 +	gui/qt/jumpskip/src/util.c \
 +	gui/qt/jumpskip/src/http.c \
 +	gui/qt/jumpskip/src/config.c \
@@ -41,7 +42,7 @@
  	gui/qt/util/timetooltip.cpp gui/qt/util/timetooltip.hpp \
  	gui/qt/util/customwidgets.cpp gui/qt/util/customwidgets.hpp \
  	gui/qt/util/searchlineedit.cpp gui/qt/util/searchlineedit.hpp \
-@@ -219,6 +242,8 @@
+@@ -219,6 +243,8 @@
  	gui/qt/components/sout/sout_widgets.moc.cpp \
  	gui/qt/util/animators.moc.cpp \
  	gui/qt/util/input_slider.moc.cpp \
@@ -52,12 +53,13 @@
  	gui/qt/util/searchlineedit.moc.cpp \
 --- a/modules/gui/qt/util/input_slider.cpp
 +++ b/modules/gui/qt/util/input_slider.cpp
-@@ -30,9 +30,12 @@
+@@ -30,9 +30,13 @@
  #include "qt.hpp"
  
  #include "util/input_slider.hpp"
 +#include "util/jumpskip.hpp"
 +#include "util/jumpskip_settings.hpp"
++#include "util/jumpskipmedia.hpp"
  #include "util/timetooltip.hpp"
  #include "adapters/seekpoints.hpp"
  #include "input_manager.hpp"
@@ -65,7 +67,7 @@
  #include "imagehelper.hpp"
  
  #include <QPaintEvent>
-@@ -52,6 +55,15 @@
+@@ -52,6 +56,16 @@
  #include <QDebug>
  #include <QScreen>
  #include <QSequentialAnimationGroup>
@@ -73,6 +75,7 @@
 +#include <QMenu>
 +#include <QAction>
 +#include <QActionGroup>
++#include <QHash>
 +#include <QKeySequence>
 +#include <QShortcut>
 +#include <QContextMenuEvent>
@@ -81,18 +84,40 @@
  
  namespace {
      int const MIN_SLIDER_VALUE = 0;
-@@ -64,7 +76,9 @@
+@@ -63,8 +77,31 @@
+     int const FADEOUT_DELAY = 2000;
  }
  
++static QColor jumpskipKindColor( const QString &kind, int alpha = 255 )
++{
++    if ( kind == QLatin1String( "intro" ) )
++        return QColor( 224, 160, 48, alpha );
++    if ( kind == QLatin1String( "recap" ) )
++        return QColor( 74, 128, 208, alpha );
++    if ( kind == QLatin1String( "outro" ) )
++        return QColor( 208, 80, 80, alpha );
++    if ( kind == QLatin1String( "preview" ) )
++        return QColor( 80, 160, 80, alpha );
++    return QColor( 128, 80, 176, alpha );
++}
++
++static QString jumpskipKindName( int kind )
++{
++    QString label = QString::fromUtf8( JumpskipEditor::kindLabel( kind ) ).toLower();
++    label.replace( QLatin1Char( '-' ), QLatin1Char( '_' ) );
++    label.replace( QLatin1Char( ' ' ), QLatin1Char( '_' ) );
++    return label;
++}
++
  SeekSlider::SeekSlider( intf_thread_t *p_intf, Qt::Orientation q, QWidget *_parent, bool _static )
 -          : QSlider( q, _parent ), p_intf( p_intf ), b_classic( _static ), animLoading( NULL )
 +          : QSlider( q, _parent ), p_intf( p_intf ), b_classic( _static ), animLoading( NULL ),
 +   jumpskipLoader( NULL ), jumpskipAutoSkip( false ), jumpskipLastSkipped( -1 ),
-+   jumpskipEditor( NULL ), jumpskipDragHandle( -1 )
++   jumpskipEditor( NULL ), jumpskipDragHandle( -1 ), jumpskipDragDraft( -1 )
  {
      isSliding = false;
      isJumping = false;
-@@ -169,6 +183,50 @@
+@@ -169,6 +206,50 @@
      CONNECT( hideHandleTimer, timeout(), this, hideHandle() );
      CONNECT( startAnimLoadingTimer, timeout(), this, startAnimLoading() );
      mTimeTooltip->installEventFilter( this );
@@ -143,7 +168,7 @@
  }
  
  SeekSlider::~SeekSlider()
-@@ -224,6 +282,21 @@
+@@ -224,6 +305,21 @@
      }
  
      inputLength = length;
@@ -165,7 +190,7 @@
  }
  
  void SeekSlider::startSeekTimer()
-@@ -258,10 +331,378 @@
+@@ -258,10 +354,509 @@
          animLoading->stop();
          startAnimLoadingTimer->stop();
          mLoading = 0.0;
@@ -313,15 +338,13 @@
 +        int x2 = groove.left() + int( segment.end / total * groove.width() );
 +        if ( x2 <= x1 )
 +            x2 = x1 + 2;
-+        QColor fill( 200, 200, 200, 45 );
-+        painter.fillRect( QRect( x1, groove.top(), qMax( 1, x2 - x1 ),
-+                                 groove.height() ), fill );
-+        QPen pen( QColor( 220, 220, 220, 150 ) );
++        painter.fillRect( QRect( x1, groove.top(), qMax( 1, x2 - x1 ), groove.height() ),
++                          jumpskipKindColor( segment.kind, 55 ) );
++        QPen pen( jumpskipKindColor( segment.kind, 190 ) );
 +        pen.setStyle( Qt::DotLine );
 +        painter.setPen( pen );
 +        painter.setBrush( Qt::NoBrush );
-+        painter.drawRect( QRect( x1, groove.top(), qMax( 1, x2 - x1 ),
-+                                 groove.height() ) );
++        painter.drawRect( QRect( x1, groove.top(), qMax( 1, x2 - x1 ), groove.height() ) );
 +    }
 +    painter.restore();
 +}
@@ -331,7 +354,46 @@
 +    if ( uri != jumpskipUri )
 +        return;
 +    setJumpskipSegments( segments );
++    jumpskipReloadPending();
 +    update();
++}
++
++void SeekSlider::jumpskipReloadPending()
++{
++    if ( jumpskipUri.isEmpty() || jumpskipEditor->count() > 0 )
++        return;
++    JumpskipSegments pending;
++    jumpskipLoader->pendingSegments( jumpskipUri, inputLength, &pending );
++    for ( int i = 0; i < pending.size(); ++i ) {
++        const JumpskipSegment &segment = pending.at( i );
++        int kind = JumpskipIntro;
++        if ( segment.kind == QLatin1String( "recap" ) )
++            kind = JumpskipRecap;
++        else if ( segment.kind == QLatin1String( "outro" ) )
++            kind = JumpskipOutro;
++        else if ( segment.kind == QLatin1String( "preview" ) )
++            kind = JumpskipPreview;
++        else if ( segment.kind == QLatin1String( "post_credits" ) )
++            kind = JumpskipPostCredits;
++        jumpskipEditor->adopt( kind, segment.start, segment.end, true );
++    }
++}
++
++int SeekSlider::jumpskipDraftAtX( int x ) const
++{
++    QRect groove = jumpskipGrooveRect();
++    if ( !groove.isValid() || groove.width() <= 0 || inputLength <= 0 )
++        return -1;
++    double seconds = ( x - groove.left() ) / double( groove.width() ) * inputLength;
++    const QVector<JumpskipDraft> &drafts = jumpskipEditor->drafts();
++    for ( int i = drafts.size() - 1; i >= 0; --i ) {
++        const JumpskipDraft &draft = drafts.at( i );
++        if ( !draft.hasStart )
++            continue;
++        if ( draft.hasEnd && seconds >= draft.start && seconds <= draft.end )
++            return i;
++    }
++    return -1;
 +}
 +
 +void SeekSlider::contextMenuEvent( QContextMenuEvent *event )
@@ -339,52 +401,88 @@
 +    input_thread_t *p_input = THEMIM->getInput();
 +    int64_t time = p_input ? var_GetInteger( p_input, "time" ) : 0;
 +    int index = jumpskipSegmentAt( time / 1000000.0 );
-+    const JumpskipDraft &draft = jumpskipEditor->draft();
-+    const QString kindLabel = QString::fromUtf8( JumpskipEditor::kindLabel( draft.kind ) );
++    int hovered = jumpskipDraftAtX( event->pos().x() );
++    const int activeIndex = jumpskipEditor->activeIndex();
++    const JumpskipDraft *active = jumpskipEditor->at( activeIndex );
 +
 +    QMenu menu( this );
 +    QAction *settingsAction = menu.addAction( tr( "JumpSkip-Einstellungen…" ) );
-+    menu.addSeparator();
++    QAction *mediaAction = menu.addAction( tr( "Medien-Daten bearbeiten…" ) );
 +
-+    QMenu *typeMenu = menu.addMenu( tr( "Typ: %1" ).arg( kindLabel ) );
-+    QActionGroup *typeGroup = new QActionGroup( &menu );
-+    typeGroup->setExclusive( true );
++    QHash<QAction *, QPair<int, int>> markerKinds;
++    QList<QAction *> markerRemove;
++    QAction *markerSubmit = nullptr;
++    QAction *removeAllAction = nullptr;
++    if ( hovered >= 0 ) {
++        const JumpskipDraft &draft = jumpskipEditor->drafts().at( hovered );
++        menu.addSeparator();
++        QMenu *markerMenu = menu.addMenu(
++            tr( "Bereich: %1" ).arg( QString::fromUtf8( JumpskipEditor::kindLabel( draft.kind ) ) ) );
++        QMenu *kindMenu = markerMenu->addMenu( tr( "Typ ändern" ) );
++        for ( int kind = JumpskipIntro; kind <= JumpskipPostCredits; ++kind ) {
++            QAction *action = kindMenu->addAction(
++                QString::fromUtf8( JumpskipEditor::kindLabel( kind ) ) );
++            action->setCheckable( true );
++            action->setChecked( kind == draft.kind );
++            markerKinds.insert( action, qMakePair( hovered, kind ) );
++        }
++        markerSubmit = markerMenu->addAction( tr( "Diesen Bereich melden" ) );
++        markerSubmit->setEnabled( draft.hasStart && draft.hasEnd && !draft.pending );
++        QAction *remove = markerMenu->addAction( tr( "Diesen Bereich entfernen" ) );
++        markerRemove.append( remove );
++        if ( jumpskipEditor->count() > 1 )
++            removeAllAction = markerMenu->addAction( tr( "Alle Bereiche entfernen" ) );
++    }
++
++    menu.addSeparator();
++    const QString kindLabel = QString::fromUtf8(
++        JumpskipEditor::kindLabel( active ? active->kind : JumpskipIntro ) );
++    QMenu *typeMenu = menu.addMenu( tr( "Neuer Bereich: %1" ).arg( kindLabel ) );
++    QHash<QAction *, int> typeKinds;
 +    for ( int kind = JumpskipIntro; kind <= JumpskipPostCredits; ++kind ) {
 +        QAction *action = typeMenu->addAction(
 +            QString::fromUtf8( JumpskipEditor::kindLabel( kind ) ) );
 +        action->setCheckable( true );
-+        action->setChecked( kind == draft.kind );
-+        action->setData( kind );
-+        typeGroup->addAction( action );
++        action->setChecked( kind == ( active ? active->kind : JumpskipIntro ) );
++        typeKinds.insert( action, kind );
 +    }
 +
 +    QAction *pointAction;
-+    if ( !draft.hasStart )
++    if ( !active || ( active->hasStart && active->hasEnd ) )
 +        pointAction = menu.addAction( tr( "%1-Start setzen" ).arg( kindLabel ) );
-+    else if ( !draft.hasEnd )
++    else if ( !active->hasEnd )
 +        pointAction = menu.addAction( tr( "%1-Ende setzen" ).arg( kindLabel ) );
 +    else
 +        pointAction = menu.addAction( tr( "Zeitpunkte bearbeiten…" ) );
 +
 +    QAction *preciseAction = menu.addAction( tr( "Zeitpunkte exakt eingeben… (F9)" ) );
-+    QAction *submitAction = menu.addAction( tr( "Segment melden" ) );
-+    submitAction->setEnabled( draft.hasStart && draft.hasEnd && !jumpskipUri.isEmpty() );
++    QAction *submitAction = menu.addAction( tr( "Alle vollständigen Bereiche melden" ) );
++    bool anyComplete = false;
++    for ( int i = 0; i < jumpskipEditor->count(); ++i ) {
++        const JumpskipDraft *d = jumpskipEditor->at( i );
++        if ( d && d->hasStart && d->hasEnd && !d->pending )
++            anyComplete = true;
++    }
++    submitAction->setEnabled( anyComplete && !jumpskipUri.isEmpty() );
 +
-+    QMenu *suggestionMenu = NULL;
-+    QList<QAction *> suggestionActions;
++    QMenu *suggestionMenu = nullptr;
++    QHash<QAction *, int> suggestionActions;
 +    if ( !jumpskipSuggestions.isEmpty() ) {
 +        suggestionMenu = menu.addMenu( tr( "Vorschlag übernehmen (vorherige Folge)" ) );
 +        for ( int i = 0; i < jumpskipSuggestions.size(); ++i ) {
 +            const JumpskipSegment &segment = jumpskipSuggestions.at( i );
 +            QAction *action = suggestionMenu->addAction(
-+                QStringLiteral( "%1: %2–%3 s" )
-+                    .arg( segment.kind )
-+                    .arg( segment.start, 0, 'f', 0 )
-+                    .arg( segment.end, 0, 'f', 0 ) );
-+            action->setData( i );
-+            suggestionActions.append( action );
++                QStringLiteral( "%1: %2–%3 s" ).arg( segment.kind )
++                    .arg( segment.start, 0, 'f', 0 ).arg( segment.end, 0, 'f', 0 ) );
++            suggestionActions.insert( action, i );
 +        }
 +    }
++
++    const int pending = jumpskipLoader->pendingCount();
++    QAction *sendPendingAction = nullptr;
++    if ( pending > 0 )
++        sendPendingAction = menu.addAction(
++            tr( "Ausstehende Meldungen senden (%1)" ).arg( pending ) );
 +
 +    QAction *hint = menu.addAction( tr( "F7 = Start, F8 = Ende" ) );
 +    hint->setEnabled( false );
@@ -409,19 +507,39 @@
 +            if ( !jumpskipUri.isEmpty() )
 +                jumpskipLoader->request( jumpskipUri, inputLength );
 +        }
++    } else if ( chosen == mediaAction ) {
++        jumpskipEditMedia( this, jumpskipLoader, jumpskipUri );
++        if ( !jumpskipUri.isEmpty() )
++            jumpskipLoader->request( jumpskipUri, inputLength );
++    } else if ( markerKinds.contains( chosen ) ) {
++        QPair<int, int> entry = markerKinds.value( chosen );
++        jumpskipEditor->setKindAt( entry.first, entry.second );
++        jumpskipEditor->setActive( entry.first );
++    } else if ( markerRemove.contains( chosen ) ) {
++        jumpskipEditor->removeAt( hovered );
++    } else if ( chosen == removeAllAction ) {
++        jumpskipEditor->clearAll();
++    } else if ( chosen == markerSubmit ) {
++        jumpskipEditor->setActive( hovered );
++        jumpskipSubmit();
++    } else if ( typeKinds.contains( chosen ) ) {
++        jumpskipEditor->setKind( typeKinds.value( chosen ) );
 +    } else if ( chosen == pointAction ) {
-+        if ( !draft.hasStart )
++        if ( !active || ( active->hasStart && active->hasEnd ) ) {
++            jumpskipEditor->newDraft( active ? active->kind : JumpskipIntro );
 +            jumpskipSetStart();
-+        else if ( !draft.hasEnd )
++        } else if ( !active->hasEnd ) {
 +            jumpskipSetEnd();
-+        else
++        } else {
 +            jumpskipEditor->openPreciseDialog( this, inputLength );
++        }
 +    } else if ( chosen == preciseAction ) {
 +        jumpskipEditor->openPreciseDialog( this, inputLength );
 +    } else if ( chosen == submitAction ) {
 +        jumpskipSubmit();
 +    } else if ( suggestionActions.contains( chosen ) ) {
-+        const JumpskipSegment &segment = jumpskipSuggestions.at( chosen->data().toInt() );
++        const JumpskipSegment &segment =
++            jumpskipSuggestions.at( suggestionActions.value( chosen ) );
 +        int kind = JumpskipIntro;
 +        if ( segment.kind == QLatin1String( "recap" ) )
 +            kind = JumpskipRecap;
@@ -434,15 +552,21 @@
 +        jumpskipEditor->adopt( kind, segment.start, segment.end );
 +        jumpskipSuggestions.clear();
 +        update();
++    } else if ( chosen == sendPendingAction ) {
++        QString message;
++        bool ok = jumpskipLoader->sendPending( &message );
++        if ( ok )
++            msg_Info( p_intf, "JumpSkip: ausstehende Meldungen: %s", qtu( message ) );
++        else
++            msg_Warn( p_intf, "JumpSkip: ausstehende Meldungen fehlgeschlagen: %s", qtu( message ) );
++        jumpskipEditor->clearAll();
++        jumpskipReloadPending();
 +    } else if ( chosen == skipAction ) {
 +        jumpskipSkip( index );
 +    } else if ( chosen == autoAction ) {
 +        jumpskipAutoSkip = autoAction->isChecked();
 +    } else if ( chosen == reloadAction && !jumpskipUri.isEmpty() ) {
 +        jumpskipLoader->request( jumpskipUri, inputLength );
-+    } else if ( typeGroup->actions().contains( chosen ) ) {
-+        jumpskipEditor->setKind( chosen->data().toInt() );
-+        update();
 +    }
 +}
 +
@@ -477,40 +601,52 @@
 +
 +void SeekSlider::jumpskipMoveStart( double delta )
 +{
-+    const JumpskipDraft &draft = jumpskipEditor->draft();
-+    if ( draft.hasStart )
-+        jumpskipEditor->moveStart( draft.start + delta, inputLength );
++    int index = jumpskipEditor->activeIndex();
++    const JumpskipDraft *draft = jumpskipEditor->at( index );
++    if ( draft && draft->hasStart )
++        jumpskipEditor->moveStart( index, draft->start + delta, inputLength );
 +}
 +
 +void SeekSlider::jumpskipMoveEnd( double delta )
 +{
-+    const JumpskipDraft &draft = jumpskipEditor->draft();
-+    if ( draft.hasEnd )
-+        jumpskipEditor->moveEnd( draft.end + delta, inputLength );
++    int index = jumpskipEditor->activeIndex();
++    const JumpskipDraft *draft = jumpskipEditor->at( index );
++    if ( draft && draft->hasEnd )
++        jumpskipEditor->moveEnd( index, draft->end + delta, inputLength );
 +}
 +
 +void SeekSlider::jumpskipSubmit()
 +{
-+    const JumpskipDraft &draft = jumpskipEditor->draft();
-+    if ( !draft.hasStart || !draft.hasEnd || jumpskipUri.isEmpty() )
++    if ( jumpskipUri.isEmpty() )
 +        return;
-+    QString message;
-+    QApplication::setOverrideCursor( Qt::WaitCursor );
-+    bool accepted = jumpskipLoader->submit( jumpskipUri, (js_segment_kind)draft.kind,
-+                                            draft.start, draft.end, inputLength, &message );
-+    QApplication::restoreOverrideCursor();
-+    if ( accepted ) {
-+        jumpskipEditor->clear();
-+        msg_Info( p_intf, "JumpSkip: Meldung gesendet: %s", qtu( message ) );
-+    } else {
-+        msg_Warn( p_intf, "JumpSkip: Meldung fehlgeschlagen: %s", qtu( message ) );
++    QVector<JumpskipDraft> snapshot = jumpskipEditor->drafts();
++    for ( int i = snapshot.size() - 1; i >= 0; --i ) {
++        const JumpskipDraft &draft = snapshot.at( i );
++        if ( !draft.hasStart || !draft.hasEnd || draft.pending )
++            continue;
++        QString message;
++        bool accepted = jumpskipLoader->submit( jumpskipUri,
++            (js_segment_kind)draft.kind, draft.start, draft.end, inputLength, &message );
++        if ( accepted ) {
++            msg_Info( p_intf, "JumpSkip: Meldung gesendet: %s", qtu( message ) );
++            if ( i < jumpskipEditor->count() )
++                jumpskipEditor->removeAt( i );
++        } else {
++            msg_Warn( p_intf, "JumpSkip: Meldung fehlgeschlagen (lokal gespeichert): %s",
++                      qtu( message ) );
++            if ( i < jumpskipEditor->count() )
++                jumpskipEditor->setPending( i, true );
++            if ( message.contains( QStringLiteral( "unvollständig" ) ) )
++                jumpskipEditMedia( this, jumpskipLoader, jumpskipUri );
++        }
 +    }
++    update();
 +}
 +
 +void SeekSlider::jumpskipPaintDraft( QPainter &painter )
 +{
-+    const JumpskipDraft &draft = jumpskipEditor->draft();
-+    if ( ( !draft.hasStart && !draft.hasEnd ) || inputLength <= 0 )
++    const QVector<JumpskipDraft> &drafts = jumpskipEditor->drafts();
++    if ( drafts.isEmpty() || inputLength <= 0 )
 +        return;
 +
 +    QRect groove = jumpskipGrooveRect();
@@ -518,72 +654,106 @@
 +        return;
 +
 +    const double total = inputLength;
-+    const int xStart = groove.left() + int( draft.start / total * groove.width() );
-+    const int xEnd = groove.left() + int( ( draft.hasEnd ? draft.end : draft.start ) /
-+                                           total * groove.width() );
-+
++    const int active = jumpskipEditor->activeIndex();
 +    painter.save();
 +    painter.setClipRect( groove.adjusted( -4, -4, 4, 4 ) );
-+    if ( draft.hasStart && draft.hasEnd ) {
-+        QPen pen( QColor( 255, 255, 255, 190 ) );
-+        pen.setStyle( Qt::DashLine );
-+        painter.setPen( pen );
-+        painter.setBrush( Qt::NoBrush );
-+        painter.drawRect( QRect( xStart, groove.top(), qMax( 1, xEnd - xStart ),
-+                                 groove.height() ) );
++    for ( int i = 0; i < drafts.size(); ++i ) {
++        const JumpskipDraft &draft = drafts.at( i );
++        if ( !draft.hasStart )
++            continue;
++        const QColor color = jumpskipKindColor( jumpskipKindName( draft.kind ) );
++        const int xStart = groove.left() + int( draft.start / total * groove.width() );
++        const int xEnd = groove.left() + int( ( draft.hasEnd ? draft.end : draft.start ) /
++                                               total * groove.width() );
++
++        if ( draft.pending && draft.hasEnd ) {
++            QColor fill = color;
++            fill.setAlpha( 210 );
++            painter.fillRect( QRect( xStart, groove.top(), qMax( 2, xEnd - xStart ),
++                                     groove.height() ), fill );
++            QPen white( QColor( 255, 255, 255, 235 ) );
++            white.setStyle( Qt::DashLine );
++            painter.setPen( white );
++            painter.setBrush( Qt::NoBrush );
++            painter.drawRect( QRect( xStart, groove.top(), qMax( 2, xEnd - xStart ),
++                                     groove.height() ) );
++        } else if ( draft.hasStart && draft.hasEnd ) {
++            QPen pen( QColor( color.red(), color.green(), color.blue(), 210 ) );
++            pen.setStyle( Qt::DashLine );
++            painter.setPen( pen );
++            painter.setBrush( Qt::NoBrush );
++            painter.drawRect( QRect( xStart, groove.top(), qMax( 1, xEnd - xStart ),
++                                     groove.height() ) );
++        }
++
++        if ( i == active && !draft.pending ) {
++            painter.setPen( Qt::NoPen );
++            painter.setBrush( QColor( 255, 255, 255, 235 ) );
++            const int handleWidth = 7;
++            painter.drawRoundedRect( QRect( xStart - handleWidth / 2, groove.top() - 2,
++                                            handleWidth, groove.height() + 4 ), 2, 2 );
++            if ( draft.hasEnd )
++                painter.drawRoundedRect( QRect( xEnd - handleWidth / 2, groove.top() - 2,
++                                                handleWidth, groove.height() + 4 ), 2, 2 );
++        }
 +    }
-+    painter.setPen( Qt::NoPen );
-+    painter.setBrush( QColor( 255, 255, 255, 235 ) );
-+    const int handleWidth = 7;
-+    if ( draft.hasStart )
-+        painter.drawRoundedRect( QRect( xStart - handleWidth / 2, groove.top() - 2,
-+                                        handleWidth, groove.height() + 4 ), 2, 2 );
-+    if ( draft.hasEnd )
-+        painter.drawRoundedRect( QRect( xEnd - handleWidth / 2, groove.top() - 2,
-+                                        handleWidth, groove.height() + 4 ), 2, 2 );
 +    painter.restore();
  }
  
  void SeekSlider::processReleasedButton()
-@@ -281,6 +722,11 @@
+@@ -281,6 +876,12 @@
  
  void SeekSlider::mouseReleaseEvent( QMouseEvent *event )
  {
 +    if ( jumpskipDragHandle >= 0 ) {
 +        jumpskipDragHandle = -1;
++        jumpskipDragDraft = -1;
 +        event->accept();
 +        return;
 +    }
      if ( event->button() != Qt::LeftButton && event->button() != Qt::MidButton )
      {
          QSlider::mouseReleaseEvent( event );
-@@ -292,6 +738,25 @@
+@@ -292,6 +893,38 @@
  
  void SeekSlider::mousePressEvent( QMouseEvent* event )
  {
 +    if ( event->button() == Qt::LeftButton && inputLength > 0 ) {
-+        const JumpskipDraft &draft = jumpskipEditor->draft();
 +        QRect groove = jumpskipGrooveRect();
-+        if ( groove.isValid() && ( draft.hasStart || draft.hasEnd ) ) {
-+            const int xStart = groove.left() + int( draft.start / inputLength * groove.width() );
-+            const int xEnd = groove.left() + int( ( draft.hasEnd ? draft.end : draft.start ) /
-+                                                 inputLength * groove.width() );
-+            if ( draft.hasEnd && qAbs( event->x() - xEnd ) <= 8 ) {
-+                jumpskipDragHandle = 1;
-+                event->accept();
-+                return;
-+            }
-+            if ( draft.hasStart && qAbs( event->x() - xStart ) <= 8 ) {
-+                jumpskipDragHandle = 0;
-+                event->accept();
-+                return;
++        if ( groove.isValid() && groove.width() > 0 ) {
++            const QVector<JumpskipDraft> &drafts = jumpskipEditor->drafts();
++            for ( int i = drafts.size() - 1; i >= 0; --i ) {
++                const JumpskipDraft &draft = drafts.at( i );
++                if ( !draft.hasStart || draft.pending )
++                    continue;
++                const int xStart = groove.left() + int( draft.start / inputLength * groove.width() );
++                const int xEnd = groove.left() + int( ( draft.hasEnd ? draft.end : draft.start ) /
++                                                     inputLength * groove.width() );
++                if ( draft.hasEnd && qAbs( event->x() - xEnd ) <= 8 ) {
++                    jumpskipDragHandle = 1;
++                    jumpskipDragDraft = i;
++                    jumpskipEditor->setActive( i );
++                    event->accept();
++                    return;
++                }
++                if ( qAbs( event->x() - xStart ) <= 8 ) {
++                    jumpskipDragHandle = 0;
++                    jumpskipDragDraft = i;
++                    jumpskipEditor->setActive( i );
++                    event->accept();
++                    return;
++                }
++                if ( draft.hasEnd && jumpskipDraftAtX( event->x() ) == i ) {
++                    jumpskipEditor->setActive( i );
++                    break;
++                }
 +            }
 +        }
 +    }
      /* Right-click */
      if ( !isEnabled() ||
           ( event->button() != Qt::LeftButton && event->button() != Qt::MidButton )
-@@ -348,6 +813,18 @@
+@@ -348,6 +981,18 @@
  
  void SeekSlider::mouseMoveEvent( QMouseEvent *event )
  {
@@ -592,9 +762,9 @@
 +        if ( groove.isValid() && groove.width() > 0 ) {
 +            double seconds = ( event->x() - groove.left() ) / double( groove.width() ) * inputLength;
 +            if ( jumpskipDragHandle == 0 )
-+                jumpskipEditor->moveStart( seconds, inputLength );
++                jumpskipEditor->moveStart( jumpskipDragDraft, seconds, inputLength );
 +            else
-+                jumpskipEditor->moveEnd( seconds, inputLength );
++                jumpskipEditor->moveEnd( jumpskipDragDraft, seconds, inputLength );
 +            event->accept();
 +            return;
 +        }
@@ -602,7 +772,7 @@
      if ( ! ( event->buttons() & ( Qt::LeftButton | Qt::MidButton ) ) )
      {
          /* Handle button release when mouserelease has been hijacked by popup */
-@@ -467,9 +944,18 @@
+@@ -467,9 +1112,18 @@
              option.points << point.time;
          QPainter painter( this );
          style()->drawComplexControl( QStyle::CC_Slider, &option, &painter, this );
@@ -658,7 +828,7 @@
      void paintEvent(QPaintEvent *ev) Q_DECL_OVERRIDE;
  
      bool eventFilter( QObject *obj, QEvent *event ) Q_DECL_OVERRIDE;
-@@ -117,6 +123,34 @@
+@@ -117,6 +123,37 @@
      QTimer *hideHandleTimer;
      QTimer *startAnimLoadingTimer;
  
@@ -673,6 +843,7 @@
 +
 +    JumpskipEditor *jumpskipEditor;
 +    int jumpskipDragHandle; /* -1 none, 0 start, 1 end */
++    int jumpskipDragDraft;
 +
 +    double jumpskipPositionSeconds() const;
 +    QRect jumpskipGrooveRect() const;
@@ -681,6 +852,8 @@
 +    void jumpskipMoveStart( double delta );
 +    void jumpskipMoveEnd( double delta );
 +    void jumpskipSubmit();
++    void jumpskipReloadPending();
++    int jumpskipDraftAtX( int x ) const;
 +    void jumpskipPaintSuggestions( QPainter &painter );
 +    void jumpskipPaintDraft( QPainter &painter );
 +
@@ -693,7 +866,7 @@
  public slots:
      void setPosition( float, int64_t, int );
      void setSeekable( bool b ) { b_seekable = b ; }
-@@ -128,6 +162,9 @@
+@@ -128,6 +165,9 @@
      void updatePos();
      void inputUpdated( bool );
      void startAnimLoading();
@@ -705,7 +878,7 @@
      void sliderDragged( float );
 --- /dev/null
 +++ b/modules/gui/qt/util/jumpskip.cpp
-@@ -0,0 +1,548 @@
+@@ -0,0 +1,826 @@
 +/*****************************************************************************
 + * jumpskip.cpp : JumpSkip segment data for the Qt seek bar
 + *****************************************************************************
@@ -724,6 +897,14 @@
 +#include "jumpskip.hpp"
 +
 +#include <QByteArray>
++#include <QDateTime>
++#include <QDir>
++#include <QFile>
++#include <QFileInfo>
++#include <QJsonArray>
++#include <QJsonDocument>
++#include <QJsonObject>
++#include <QMutex>
 +#include <QMutexLocker>
 +#include <QStringList>
 +
@@ -777,6 +958,136 @@
 +    target->mal = source->mal;
 +    target->is_tv = source->is_tv;
 +    target->duration = source->duration;
++}
++
++
++static char *jumpskipCacheDir( const js_config *config );
++
++/* ------------------------------------------------------------------ */
++/* Local pending queue and media overrides (Qt JSON files)             */
++/* ------------------------------------------------------------------ */
++
++static QString jumpskipJsonPath( const char *name )
++{
++    js_config config;
++    js_config_init( &config );
++    char *configPath = js_config_default_path();
++    if ( configPath != NULL ) {
++        js_config_load( &config, configPath );
++        free( configPath );
++    }
++    char *dir = jumpskipCacheDir( &config );
++    QString path;
++    if ( dir != NULL ) {
++        path = QString::fromUtf8( dir ) + QLatin1Char( '/' ) + QLatin1String( name );
++        free( dir );
++    }
++    js_config_free( &config );
++    return path;
++}
++
++static QJsonArray jumpskipReadArray( const QString &path )
++{
++    QFile file( path );
++    if ( !file.open( QIODevice::ReadOnly ) )
++        return QJsonArray();
++    QJsonDocument doc = QJsonDocument::fromJson( file.readAll() );
++    return doc.isArray() ? doc.array() : QJsonArray();
++}
++
++static bool jumpskipWriteArray( const QString &path, const QJsonArray &array )
++{
++    if ( path.isEmpty() )
++        return false;
++    QDir().mkpath( QFileInfo( path ).absolutePath() );
++    QFile file( path );
++    if ( !file.open( QIODevice::WriteOnly | QIODevice::Truncate ) )
++        return false;
++    return file.write( QJsonDocument( array ).toJson( QJsonDocument::Compact ) ) >= 0;
++}
++
++static QJsonObject jumpskipReadOverrides()
++{
++    QFile file( jumpskipJsonPath( "media-overrides.json" ) );
++    if ( !file.open( QIODevice::ReadOnly ) )
++        return QJsonObject();
++    QJsonDocument doc = QJsonDocument::fromJson( file.readAll() );
++    return doc.isObject() ? doc.object() : QJsonObject();
++}
++
++static void jumpskipApplyOverride( js_media &media, const QString &uri )
++{
++    QJsonObject overrides = jumpskipReadOverrides();
++    QJsonObject entry = overrides.value( uri ).toObject();
++    if ( entry.isEmpty() )
++        return;
++    if ( entry.contains( QStringLiteral( "title" ) ) ) {
++        free( media.title );
++        media.title = js_strdup( entry.value( QStringLiteral( "title" ) ).toString().toUtf8().constData() );
++    }
++    if ( entry.contains( QStringLiteral( "imdb" ) ) ) {
++        free( media.imdb );
++        media.imdb = js_strdup( entry.value( QStringLiteral( "imdb" ) ).toString().toUtf8().constData() );
++    }
++    if ( entry.contains( QStringLiteral( "year" ) ) )
++        media.year = entry.value( QStringLiteral( "year" ) ).toInt();
++    if ( entry.contains( QStringLiteral( "season" ) ) ) {
++        media.season = entry.value( QStringLiteral( "season" ) ).toInt();
++        if ( media.season > 0 ) media.is_tv = true;
++    }
++    if ( entry.contains( QStringLiteral( "episode" ) ) ) {
++        media.episode = entry.value( QStringLiteral( "episode" ) ).toInt();
++        if ( media.episode > 0 ) media.is_tv = true;
++    }
++}
++
++static void jumpskipUpdatePending( const QString &uri, const js_media &media,
++                                   js_segment_kind kind, double start, double end,
++                                   double duration, bool accepted,
++                                   const QString &message )
++{
++    QString path = jumpskipJsonPath( "pending.json" );
++    QJsonArray array = jumpskipReadArray( path );
++    int found = -1;
++    for ( int i = 0; i < array.size(); ++i ) {
++        QJsonObject obj = array.at( i ).toObject();
++        if ( obj.value( QStringLiteral( "uri" ) ).toString() == uri &&
++             obj.value( QStringLiteral( "kind" ) ).toInt() == (int)kind &&
++             qAbs( obj.value( QStringLiteral( "start" ) ).toDouble() - start ) < 0.01 &&
++             qAbs( obj.value( QStringLiteral( "end" ) ).toDouble() - end ) < 0.01 ) {
++            found = i;
++            break;
++        }
++    }
++    if ( accepted ) {
++        if ( found >= 0 ) {
++            array.removeAt( found );
++            jumpskipWriteArray( path, array );
++        }
++        return;
++    }
++    QJsonObject obj = found >= 0 ? array.at( found ).toObject() : QJsonObject();
++    if ( found < 0 )
++        obj.insert( QStringLiteral( "created_at" ), QDateTime::currentSecsSinceEpoch() );
++    obj.insert( QStringLiteral( "uri" ), uri );
++    obj.insert( QStringLiteral( "title" ), media.title ? QString::fromUtf8( media.title ) : QString() );
++    obj.insert( QStringLiteral( "imdb" ), media.imdb ? QString::fromUtf8( media.imdb ) : QString() );
++    obj.insert( QStringLiteral( "year" ), media.year );
++    obj.insert( QStringLiteral( "season" ), media.season );
++    obj.insert( QStringLiteral( "episode" ), media.episode );
++    obj.insert( QStringLiteral( "is_tv" ), media.is_tv );
++    obj.insert( QStringLiteral( "duration" ), duration );
++    obj.insert( QStringLiteral( "kind" ), (int)kind );
++    obj.insert( QStringLiteral( "start" ), start );
++    obj.insert( QStringLiteral( "end" ), end );
++    obj.insert( QStringLiteral( "attempts" ),
++                found >= 0 ? obj.value( QStringLiteral( "attempts" ) ).toInt() + 1 : 1 );
++    obj.insert( QStringLiteral( "last_error" ), message );
++    if ( found >= 0 )
++        array.replace( found, obj );
++    else
++        array.append( obj );
++    jumpskipWriteArray( path, array );
 +}
 +
 +static const char *jumpskipProviderKey( const js_provider_config *config,
@@ -865,6 +1176,7 @@
 +        js_config_free( &config );
 +        return output;
 +    }
++    jumpskipApplyOverride( media, m_uri );
 +    if ( m_duration > 0.0 )
 +        media.duration = m_duration;
 +
@@ -1161,6 +1473,7 @@
 +        return false;
 +    }
 +    media.duration = lengthSeconds > 0 ? lengthSeconds : 0.0;
++    jumpskipApplyOverride( media, uri );
 +
 +    if ( media.imdb == NULL || media.imdb[0] == '\0' )
 +    {
@@ -1235,6 +1548,11 @@
 +    }
 +
 +    js_provider_list_free( &providers );
++
++    jumpskipUpdatePending( uri, media, kind, start, end,
++                           lengthSeconds > 0 ? (double)lengthSeconds : 0.0,
++                           accepted, message != NULL ? *message : QString() );
++
 +    js_media_free( &media );
 +    js_config_free( &config );
 +
@@ -1254,9 +1572,142 @@
 +
 +    return accepted;
 +}
++
++
++void JumpskipLoader::readMedia( const QString &uri, QString *title, QString *imdb,
++                                int *year, int *season, int *episode )
++{
++    QMutexLocker locker( &jumpskipApiMutex() );
++    js_media media;
++    js_media_init( &media );
++    const QByteArray path = uri.toUtf8();
++    if ( !uri.isEmpty() && js_identify_path( path.constData(), NULL, &media ) == 0 )
++        jumpskipApplyOverride( media, uri );
++    if ( title )  *title  = media.title ? QString::fromUtf8( media.title ) : QString();
++    if ( imdb )   *imdb   = media.imdb ? QString::fromUtf8( media.imdb ) : QString();
++    if ( year )   *year   = media.year;
++    if ( season ) *season = media.season;
++    if ( episode ) *episode = media.episode;
++    js_media_free( &media );
++}
++
++void JumpskipLoader::saveMediaOverride( const QString &uri, const QString &title,
++                                        const QString &imdb, int year, int season,
++                                        int episode )
++{
++    QMutexLocker locker( &jumpskipApiMutex() );
++    QJsonObject overrides = jumpskipReadOverrides();
++    QJsonObject entry;
++    entry.insert( QStringLiteral( "title" ), title );
++    entry.insert( QStringLiteral( "imdb" ), imdb );
++    entry.insert( QStringLiteral( "year" ), year );
++    entry.insert( QStringLiteral( "season" ), season );
++    entry.insert( QStringLiteral( "episode" ), episode );
++    overrides.insert( uri, entry );
++    QFile file( jumpskipJsonPath( "media-overrides.json" ) );
++    if ( file.open( QIODevice::WriteOnly | QIODevice::Truncate ) )
++        file.write( QJsonDocument( overrides ).toJson( QJsonDocument::Compact ) );
++}
++
++bool JumpskipLoader::autoCompleteMedia( const QString &uri, QString *title,
++                                        QString *imdb, int *year, int *season,
++                                        int *episode, QString *message )
++{
++    QMutexLocker locker( &jumpskipApiMutex() );
++    if ( message ) message->clear();
++    js_config config;
++    js_config_init( &config );
++    char *configPath = js_config_default_path();
++    if ( configPath != NULL ) { js_config_load( &config, configPath ); free( configPath ); }
++
++    js_media media;
++    js_media_init( &media );
++    const QByteArray path = uri.toUtf8();
++    bool ok = !uri.isEmpty() && js_identify_path( path.constData(), NULL, &media ) == 0;
++    if ( ok && title && !title->isEmpty() ) {
++        free( media.title );
++        media.title = js_strdup( title->toUtf8().constData() );
++    }
++    jumpskipApplyOverride( media, uri );
++    if ( ok && ( media.imdb == NULL || media.imdb[0] == '\0' ) ) {
++        js_resolve_config resolver;
++        js_resolve_config_init( &resolver );
++        resolver.tmdb_key = config.providers.tmdb_key;
++        resolver.timeout_sec = config.providers.timeout_sec;
++        ok = js_resolve_media( &media, &resolver ) == 0;
++    } else if ( ok ) {
++        ok = true;
++    }
++    if ( title )   *title   = media.title ? QString::fromUtf8( media.title ) : QString();
++    if ( imdb )    *imdb    = media.imdb ? QString::fromUtf8( media.imdb ) : QString();
++    if ( year )    *year    = media.year;
++    if ( season )  *season  = media.season;
++    if ( episode ) *episode = media.episode;
++    if ( message )
++        *message = ok ? QStringLiteral( "automatisch ergänzt" )
++                      : QStringLiteral( "automatische Ergänzung fehlgeschlagen" );
++    js_media_free( &media );
++    js_config_free( &config );
++    return ok;
++}
++
++int JumpskipLoader::pendingCount() const
++{
++    return jumpskipReadArray( jumpskipJsonPath( "pending.json" ) ).size();
++}
++
++void JumpskipLoader::pendingSegments( const QString &uri, double length,
++                                      JumpskipSegments *out ) const
++{
++    if ( !out )
++        return;
++    QJsonArray array = jumpskipReadArray( jumpskipJsonPath( "pending.json" ) );
++    for ( int i = 0; i < array.size(); ++i ) {
++        QJsonObject obj = array.at( i ).toObject();
++        if ( obj.value( QStringLiteral( "uri" ) ).toString() != uri )
++            continue;
++        JumpskipSegment segment;
++        segment.kind = QString::fromUtf8(
++            js_segment_kind_name( (js_segment_kind)obj.value( QStringLiteral( "kind" ) ).toInt() ) );
++        segment.start = obj.value( QStringLiteral( "start" ) ).toDouble();
++        segment.end = obj.value( QStringLiteral( "end" ) ).toDouble();
++        if ( length > 0.0 && segment.end > length )
++            segment.end = length;
++        if ( segment.end > segment.start )
++            out->append( segment );
++    }
++}
++
++bool JumpskipLoader::sendPending( QString *message )
++{
++    if ( message ) message->clear();
++    QJsonArray array = jumpskipReadArray( jumpskipJsonPath( "pending.json" ) );
++    int sent = 0, failed = 0;
++    for ( int i = 0; i < array.size(); ++i ) {
++        QJsonObject obj = array.at( i ).toObject();
++        QString uri = obj.value( QStringLiteral( "uri" ) ).toString();
++        QString result;
++        bool ok = submit( uri,
++                          (js_segment_kind)obj.value( QStringLiteral( "kind" ) ).toInt(),
++                          obj.value( QStringLiteral( "start" ) ).toDouble(),
++                          obj.value( QStringLiteral( "end" ) ).toDouble(),
++                          obj.value( QStringLiteral( "duration" ) ).toInt(),
++                          &result );
++        if ( ok )
++            sent++;
++        else {
++            failed++;
++            if ( message && message->isEmpty() )
++                *message = result;
++        }
++    }
++    if ( message && message->isEmpty() )
++        *message = QStringLiteral( "%1 gesendet, %2 fehlgeschlagen" ).arg( sent ).arg( failed );
++    return failed == 0;
++}
 --- /dev/null
 +++ b/modules/gui/qt/util/jumpskip.hpp
-@@ -0,0 +1,127 @@
+@@ -0,0 +1,140 @@
 +/*****************************************************************************
 + * jumpskip.hpp : JumpSkip segment data for the Qt seek bar
 + *****************************************************************************
@@ -1366,6 +1817,19 @@
 +    bool submit( const QString &uri, js_segment_kind kind,
 +                 double start, double end, int lengthSeconds,
 +                 QString *message );
++
++    void readMedia( const QString &uri, QString *title, QString *imdb,
++                    int *year, int *season, int *episode );
++    void saveMediaOverride( const QString &uri, const QString &title,
++                            const QString &imdb, int year, int season,
++                            int episode );
++    bool autoCompleteMedia( const QString &uri, QString *title, QString *imdb,
++                            int *year, int *season, int *episode,
++                            QString *message );
++    int pendingCount() const;
++    bool sendPending( QString *message );
++    void pendingSegments( const QString &uri, double length,
++                          JumpskipSegments *out ) const;
 +
 +signals:
 +    void segmentsReady( const QString &uri, const JumpskipSegments &segments );
@@ -1765,9 +2229,9 @@
 +#endif
 --- /dev/null
 +++ b/modules/gui/qt/util/jumpskipeditor.cpp
-@@ -0,0 +1,183 @@
+@@ -0,0 +1,272 @@
 +/*****************************************************************************
-+ * jumpskipeditor.cpp : draft segment editor for the VLC 3 integration
++ * jumpskipeditor.cpp : draft segment markers for the VLC 3 integration
 + *****************************************************************************
 + * Copyright (C) 2026 the vlc-jumpskip-native authors
 + *
@@ -1793,7 +2257,8 @@
 +
 +#include <algorithm>
 +
-+JumpskipEditor::JumpskipEditor( QObject *parent ) : QObject( parent )
++JumpskipEditor::JumpskipEditor( QObject *parent )
++    : QObject( parent ), m_active( -1 )
 +{
 +}
 +
@@ -1809,11 +2274,58 @@
 +    }
 +}
 +
++const JumpskipDraft *JumpskipEditor::at( int index ) const
++{
++    if ( index < 0 || index >= m_drafts.size() )
++        return nullptr;
++    return &m_drafts.at( index );
++}
++
++void JumpskipEditor::newDraft( int kind )
++{
++    JumpskipDraft draft;
++    if ( kind >= JumpskipIntro && kind <= JumpskipPostCredits )
++        draft.kind = kind;
++    else if ( m_active >= 0 && m_active < m_drafts.size() )
++        draft.kind = m_drafts.at( m_active ).kind;
++    m_drafts.append( draft );
++    m_active = m_drafts.size() - 1;
++    emit changed();
++}
++
++int JumpskipEditor::ensureDraft()
++{
++    if ( m_active < 0 || m_active >= m_drafts.size() ||
++         ( m_drafts.at( m_active ).hasStart && m_drafts.at( m_active ).hasEnd ) )
++    {
++        newDraft();
++    }
++    return m_active;
++}
++
 +void JumpskipEditor::setKind( int kind )
 +{
-+    if ( kind < JumpskipIntro || kind > JumpskipPostCredits || kind == m_draft.kind )
++    if ( kind < JumpskipIntro || kind > JumpskipPostCredits )
 +        return;
-+    m_draft.kind = kind;
++    int index = ensureDraft();
++    m_drafts[index].kind = kind;
++    emit changed();
++}
++
++void JumpskipEditor::setKindAt( int index, int kind )
++{
++    if ( index < 0 || index >= m_drafts.size() ||
++         kind < JumpskipIntro || kind > JumpskipPostCredits )
++        return;
++    m_drafts[index].kind = kind;
++    emit changed();
++}
++
++void JumpskipEditor::setActive( int index )
++{
++    if ( index < 0 || index >= m_drafts.size() || index == m_active )
++        return;
++    m_active = index;
 +    emit changed();
 +}
 +
@@ -1821,70 +2333,107 @@
 +{
 +    if ( length <= 0.0 )
 +        return;
-+    m_draft.start = std::max( 0.0, std::min( seconds, length - 0.5 ) );
-+    m_draft.hasStart = true;
++    int index = ensureDraft();
++    JumpskipDraft &draft = m_drafts[index];
++    draft.start = std::max( 0.0, std::min( seconds, length - 0.5 ) );
++    draft.hasStart = true;
++    draft.pending = false;
 +
-+    if ( m_draft.kind == JumpskipOutro ) {
-+        /* Near the end: use the file end, otherwise a 90 s window. */
-+        if ( length - m_draft.start <= 100.0 )
-+            m_draft.end = length;
++    if ( draft.kind == JumpskipOutro ) {
++        if ( length - draft.start <= 100.0 )
++            draft.end = length;
 +        else
-+            m_draft.end = std::min( length, m_draft.start + 90.0 );
-+        m_draft.hasEnd = true;
-+    } else if ( m_draft.kind == JumpskipIntro ) {
-+        m_draft.end = std::min( length, m_draft.start + 90.0 );
-+        m_draft.hasEnd = true;
++            draft.end = std::min( length, draft.start + 90.0 );
++        draft.hasEnd = true;
++    } else if ( draft.kind == JumpskipIntro ) {
++        draft.end = std::min( length, draft.start + 90.0 );
++        draft.hasEnd = true;
 +    } else {
-+        m_draft.hasEnd = false;
-+        m_draft.end = 0.0;
++        draft.hasEnd = false;
++        draft.end = 0.0;
 +    }
 +    emit changed();
 +}
 +
 +void JumpskipEditor::setEnd( double seconds, double length )
 +{
-+    if ( !m_draft.hasStart )
++    if ( m_active < 0 || m_active >= m_drafts.size() )
++        return;
++    JumpskipDraft &draft = m_drafts[m_active];
++    if ( !draft.hasStart )
 +        return;
 +    double end = std::max( 0.0, std::min( seconds, length ) );
-+    if ( end <= m_draft.start + 0.5 )
++    if ( end <= draft.start + 0.5 )
 +        return;
-+    m_draft.end = end;
-+    m_draft.hasEnd = true;
++    draft.end = end;
++    draft.hasEnd = true;
++    draft.pending = false;
 +    emit changed();
 +}
 +
-+void JumpskipEditor::moveStart( double seconds, double length )
++void JumpskipEditor::moveStart( int index, double seconds, double length )
 +{
-+    if ( !m_draft.hasStart || length <= 0.0 )
++    if ( index < 0 || index >= m_drafts.size() || length <= 0.0 )
 +        return;
-+    double limit = m_draft.hasEnd ? m_draft.end - 0.5 : length - 0.5;
-+    m_draft.start = std::max( 0.0, std::min( seconds, limit ) );
++    JumpskipDraft &draft = m_drafts[index];
++    if ( !draft.hasStart )
++        return;
++    double limit = draft.hasEnd ? draft.end - 0.5 : length - 0.5;
++    draft.start = std::max( 0.0, std::min( seconds, limit ) );
++    draft.pending = false;
 +    emit changed();
 +}
 +
-+void JumpskipEditor::moveEnd( double seconds, double length )
++void JumpskipEditor::moveEnd( int index, double seconds, double length )
 +{
-+    if ( !m_draft.hasEnd || length <= 0.0 )
++    if ( index < 0 || index >= m_drafts.size() || length <= 0.0 )
 +        return;
-+    m_draft.end = std::max( m_draft.start + 0.5, std::min( seconds, length ) );
++    JumpskipDraft &draft = m_drafts[index];
++    if ( !draft.hasEnd )
++        return;
++    draft.end = std::max( draft.start + 0.5, std::min( seconds, length ) );
++    draft.pending = false;
 +    emit changed();
 +}
 +
-+void JumpskipEditor::adopt( int kind, double start, double end )
++void JumpskipEditor::adopt( int kind, double start, double end, bool pending )
 +{
 +    if ( kind < JumpskipIntro || kind > JumpskipPostCredits || !( end > start ) )
 +        return;
-+    m_draft.kind = kind;
-+    m_draft.start = start;
-+    m_draft.end = end;
-+    m_draft.hasStart = true;
-+    m_draft.hasEnd = true;
++    JumpskipDraft draft;
++    draft.kind = kind;
++    draft.start = start;
++    draft.end = end;
++    draft.hasStart = true;
++    draft.hasEnd = true;
++    draft.pending = pending;
++    m_drafts.append( draft );
++    m_active = m_drafts.size() - 1;
 +    emit changed();
 +}
 +
-+void JumpskipEditor::clear()
++void JumpskipEditor::setPending( int index, bool pending )
 +{
-+    m_draft = JumpskipDraft();
++    if ( index < 0 || index >= m_drafts.size() || m_drafts[index].pending == pending )
++        return;
++    m_drafts[index].pending = pending;
++    emit changed();
++}
++
++void JumpskipEditor::removeAt( int index )
++{
++    if ( index < 0 || index >= m_drafts.size() )
++        return;
++    m_drafts.removeAt( index );
++    if ( m_active >= m_drafts.size() )
++        m_active = m_drafts.size() - 1;
++    emit changed();
++}
++
++void JumpskipEditor::clearAll()
++{
++    m_drafts.clear();
++    m_active = -1;
 +    emit changed();
 +}
 +
@@ -1892,6 +2441,10 @@
 +{
 +    if ( length <= 0.0 )
 +        return false;
++
++    if ( m_active < 0 || m_active >= m_drafts.size() )
++        newDraft();
++    JumpskipDraft &draft = m_drafts[m_active];
 +
 +    QDialog dialog( parent );
 +    dialog.setWindowTitle( QStringLiteral( "JumpSkip: Zeitpunkte" ) );
@@ -1902,20 +2455,20 @@
 +    QComboBox *kind = new QComboBox( &dialog );
 +    for ( int i = JumpskipIntro; i <= JumpskipPostCredits; ++i )
 +        kind->addItem( QString::fromUtf8( kindLabel( i ) ), i );
-+    kind->setCurrentIndex( m_draft.kind );
++    kind->setCurrentIndex( draft.kind );
 +
 +    QDoubleSpinBox *start = new QDoubleSpinBox( &dialog );
 +    start->setRange( 0.0, length );
 +    start->setDecimals( 3 );
 +    start->setSuffix( QStringLiteral( " s" ) );
-+    start->setValue( m_draft.hasStart ? m_draft.start : 0.0 );
++    start->setValue( draft.hasStart ? draft.start : 0.0 );
 +
 +    QDoubleSpinBox *end = new QDoubleSpinBox( &dialog );
 +    end->setRange( 0.0, length );
 +    end->setDecimals( 3 );
 +    end->setSuffix( QStringLiteral( " s" ) );
-+    end->setValue( m_draft.hasEnd ? m_draft.end
-+                                  : std::min( length, ( m_draft.hasStart ? m_draft.start : 0.0 ) + 90.0 ) );
++    end->setValue( draft.hasEnd ? draft.end
++                                : std::min( length, ( draft.hasStart ? draft.start : 0.0 ) + 90.0 ) );
 +
 +    form->addRow( QStringLiteral( "Typ:" ), kind );
 +    form->addRow( QStringLiteral( "Start:" ), start );
@@ -1937,23 +2490,23 @@
 +    if ( dialog.exec() != QDialog::Accepted )
 +        return false;
 +
-+    if ( end->value() <= start->value() + 0.5 ) {
++    if ( end->value() <= start->value() + 0.5 )
 +        end->setValue( std::min( length, start->value() + 90.0 ) );
-+    }
 +
-+    m_draft.kind = kind->currentData().toInt();
-+    m_draft.start = start->value();
-+    m_draft.end = end->value();
-+    m_draft.hasStart = true;
-+    m_draft.hasEnd = true;
++    draft.kind = kind->currentData().toInt();
++    draft.start = start->value();
++    draft.end = end->value();
++    draft.hasStart = true;
++    draft.hasEnd = true;
++    draft.pending = false;
 +    emit changed();
 +    return true;
 +}
 --- /dev/null
 +++ b/modules/gui/qt/util/jumpskipeditor.hpp
-@@ -0,0 +1,66 @@
+@@ -0,0 +1,80 @@
 +/*****************************************************************************
-+ * jumpskipeditor.hpp : draft segment editor for the VLC 3 integration
++ * jumpskipeditor.hpp : draft segment markers for the VLC 3 integration
 + *****************************************************************************
 + * Copyright (C) 2026 the vlc-jumpskip-native authors
 + *
@@ -1967,6 +2520,7 @@
 +#define VLC_QT_JUMPSKIPEDITOR_HPP_
 +
 +#include <QObject>
++#include <QVector>
 +
 +/* Keep the values identical to js_segment_kind. */
 +enum JumpskipKind {
@@ -1983,9 +2537,10 @@
 +    bool   hasEnd;
 +    double start;
 +    double end;
++    bool   pending; /* saved locally, not yet accepted online */
 +
 +    JumpskipDraft() : kind( JumpskipIntro ), hasStart( false ), hasEnd( false ),
-+                      start( 0.0 ), end( 0.0 ) {}
++                      start( 0.0 ), end( 0.0 ), pending( false ) {}
 +};
 +
 +class QWidget;
@@ -1996,16 +2551,25 @@
 +public:
 +    explicit JumpskipEditor( QObject *parent = nullptr );
 +
-+    const JumpskipDraft &draft() const { return m_draft; }
++    const QVector<JumpskipDraft> &drafts() const { return m_drafts; }
++    int activeIndex() const { return m_active; }
++    int count() const { return m_drafts.size(); }
++    const JumpskipDraft *at( int index ) const;
++
++    void newDraft( int kind = -1 );
 +    void setKind( int kind );
++    void setKindAt( int index, int kind );
++    void setActive( int index );
 +    void setStart( double seconds, double length );
 +    void setEnd( double seconds, double length );
-+    void moveStart( double seconds, double length );
-+    void moveEnd( double seconds, double length );
-+    void clear();
-+    void adopt( int kind, double start, double end );
++    void moveStart( int index, double seconds, double length );
++    void moveEnd( int index, double seconds, double length );
++    void adopt( int kind, double start, double end, bool pending = false );
++    void setPending( int index, bool pending );
++    void removeAt( int index );
++    void clearAll();
 +
-+    /* Precise seconds dialog; returns true when the draft changed. */
++    /* Precise seconds dialog for the active marker. */
 +    bool openPreciseDialog( QWidget *parent, double length );
 +
 +    static const char *kindLabel( int kind );
@@ -2014,7 +2578,148 @@
 +    void changed();
 +
 +private:
-+    JumpskipDraft m_draft;
++    int ensureDraft();
++
++    QVector<JumpskipDraft> m_drafts;
++    int m_active;
 +};
++
++#endif
+--- /dev/null
++++ b/modules/gui/qt/util/jumpskipmedia.cpp
+@@ -0,0 +1,106 @@
++/*****************************************************************************
++ * jumpskipmedia.cpp : manual media-data editor for the VLC 3 integration
++ *****************************************************************************
++ * Copyright (C) 2026 the vlc-jumpskip-native authors
++ *
++ * This program is free software; you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License as published by the Free
++ * Software Foundation; either version 2 of the License, or (at your option)
++ * any later version.
++ *****************************************************************************/
++
++#ifdef HAVE_CONFIG_H
++# include "config.h"
++#endif
++
++#include "jumpskipmedia.hpp"
++#include "jumpskip.hpp"
++
++#include <QCheckBox>
++#include <QDialog>
++#include <QDialogButtonBox>
++#include <QFormLayout>
++#include <QLabel>
++#include <QLineEdit>
++#include <QPushButton>
++#include <QSpinBox>
++#include <QVBoxLayout>
++
++bool jumpskipEditMedia( QWidget *parent, JumpskipLoader *loader, const QString &uri )
++{
++    QString title;
++    QString imdb;
++    int year = 0, season = 0, episode = 0;
++    loader->readMedia( uri, &title, &imdb, &year, &season, &episode );
++
++    QDialog dialog( parent );
++    dialog.setWindowTitle( QStringLiteral( "JumpSkip: Medien-Daten" ) );
++
++    QVBoxLayout *layout = new QVBoxLayout( &dialog );
++    QFormLayout *form = new QFormLayout;
++
++    QLineEdit *titleEdit = new QLineEdit( title, &dialog );
++    QLineEdit *imdbEdit = new QLineEdit( imdb, &dialog );
++    imdbEdit->setPlaceholderText( QStringLiteral( "tt1234567" ) );
++    QSpinBox *yearBox = new QSpinBox( &dialog );
++    yearBox->setRange( 0, 2100 );
++    yearBox->setSpecialValueText( QStringLiteral( "unbekannt" ) );
++    yearBox->setValue( year );
++    QSpinBox *seasonBox = new QSpinBox( &dialog );
++    seasonBox->setRange( 0, 200 );
++    seasonBox->setSpecialValueText( QStringLiteral( "unbekannt" ) );
++    seasonBox->setValue( season );
++    QSpinBox *episodeBox = new QSpinBox( &dialog );
++    episodeBox->setRange( 0, 5000 );
++    episodeBox->setSpecialValueText( QStringLiteral( "unbekannt" ) );
++    episodeBox->setValue( episode );
++
++    form->addRow( QStringLiteral( "Titel:" ), titleEdit );
++    form->addRow( QStringLiteral( "IMDb-ID:" ), imdbEdit );
++    form->addRow( QStringLiteral( "Jahr:" ), yearBox );
++    form->addRow( QStringLiteral( "Staffel:" ), seasonBox );
++    form->addRow( QStringLiteral( "Episode:" ), episodeBox );
++    layout->addLayout( form );
++
++    QLabel *status = new QLabel( &dialog );
++    status->setWordWrap( true );
++    layout->addWidget( status );
++
++    QPushButton *autoButton =
++        new QPushButton( QStringLiteral( "Automatisch ergänzen" ), &dialog );
++    QObject::connect( autoButton, &QPushButton::clicked, &dialog,
++        [loader, uri, titleEdit, imdbEdit, yearBox, seasonBox, episodeBox, status]() {
++            QString newTitle, newImdb, message;
++            int newYear = 0, newSeason = 0, newEpisode = 0;
++            bool ok = loader->autoCompleteMedia( uri, &newTitle, &newImdb,
++                                                 &newYear, &newSeason, &newEpisode,
++                                                 &message );
++            if ( !newTitle.isEmpty() )
++                titleEdit->setText( newTitle );
++            if ( !newImdb.isEmpty() )
++                imdbEdit->setText( newImdb );
++            if ( newYear > 0 )
++                yearBox->setValue( newYear );
++            if ( newSeason > 0 )
++                seasonBox->setValue( newSeason );
++            if ( newEpisode > 0 )
++                episodeBox->setValue( newEpisode );
++            status->setText( message );
++            if ( !ok && message.isEmpty() )
++                status->setText( QStringLiteral( "Automatische Ergänzung fehlgeschlagen" ) );
++        } );
++    layout->addWidget( autoButton );
++
++    QDialogButtonBox *buttons =
++        new QDialogButtonBox( QDialogButtonBox::Save | QDialogButtonBox::Cancel, &dialog );
++    QObject::connect( buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept );
++    QObject::connect( buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject );
++    layout->addWidget( buttons );
++
++    if ( dialog.exec() != QDialog::Accepted )
++        return false;
++
++    loader->saveMediaOverride( uri, titleEdit->text().trimmed(), imdbEdit->text().trimmed(),
++                               yearBox->value(), seasonBox->value(), episodeBox->value() );
++    return true;
++}
+--- /dev/null
++++ b/modules/gui/qt/util/jumpskipmedia.hpp
+@@ -0,0 +1,26 @@
++/*****************************************************************************
++ * jumpskipmedia.hpp : manual media-data editor for the VLC 3 integration
++ *****************************************************************************
++ * Copyright (C) 2026 the vlc-jumpskip-native authors
++ *
++ * This program is free software; you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License as published by the Free
++ * Software Foundation; either version 2 of the License, or (at your option)
++ * any later version.
++ *****************************************************************************/
++
++#ifndef VLC_QT_JUMPSKIPMEDIA_HPP_
++#define VLC_QT_JUMPSKIPMEDIA_HPP_
++
++class QWidget;
++class JumpskipLoader;
++class QString;
++
++/*
++ * Dialog to review and correct the media identity (title, IMDb id, year,
++ * season, episode). "Automatisch ergänzen" resolves the title through
++ * Cinemeta/TMDb. Saving stores an override used by later loads and submits.
++ */
++bool jumpskipEditMedia( QWidget *parent, JumpskipLoader *loader, const QString &uri );
 +
 +#endif

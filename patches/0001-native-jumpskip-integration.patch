@@ -165,7 +165,7 @@
  }
  
  void SeekSlider::startSeekTimer()
-@@ -258,10 +331,380 @@
+@@ -258,10 +331,378 @@
          animLoading->stop();
          startAnimLoadingTimer->stop();
          mLoading = 0.0;
@@ -501,11 +501,9 @@
 +    QApplication::restoreOverrideCursor();
 +    if ( accepted ) {
 +        jumpskipEditor->clear();
-+        QMessageBox::information( this, tr( "JumpSkip" ),
-+            tr( "Meldung gesendet: %1" ).arg( message ) );
++        msg_Info( p_intf, "JumpSkip: Meldung gesendet: %s", qtu( message ) );
 +    } else {
-+        QMessageBox::warning( this, tr( "JumpSkip" ),
-+            tr( "Meldung fehlgeschlagen: %1" ).arg( message ) );
++        msg_Warn( p_intf, "JumpSkip: Meldung fehlgeschlagen: %s", qtu( message ) );
 +    }
 +}
 +
@@ -547,7 +545,7 @@
  }
  
  void SeekSlider::processReleasedButton()
-@@ -281,6 +724,11 @@
+@@ -281,6 +722,11 @@
  
  void SeekSlider::mouseReleaseEvent( QMouseEvent *event )
  {
@@ -559,7 +557,7 @@
      if ( event->button() != Qt::LeftButton && event->button() != Qt::MidButton )
      {
          QSlider::mouseReleaseEvent( event );
-@@ -292,6 +740,25 @@
+@@ -292,6 +738,25 @@
  
  void SeekSlider::mousePressEvent( QMouseEvent* event )
  {
@@ -585,7 +583,7 @@
      /* Right-click */
      if ( !isEnabled() ||
           ( event->button() != Qt::LeftButton && event->button() != Qt::MidButton )
-@@ -348,6 +815,18 @@
+@@ -348,6 +813,18 @@
  
  void SeekSlider::mouseMoveEvent( QMouseEvent *event )
  {
@@ -604,7 +602,7 @@
      if ( ! ( event->buttons() & ( Qt::LeftButton | Qt::MidButton ) ) )
      {
          /* Handle button release when mouserelease has been hijacked by popup */
-@@ -467,9 +946,18 @@
+@@ -467,9 +944,18 @@
              option.points << point.time;
          QPainter painter( this );
          style()->drawComplexControl( QStyle::CC_Slider, &option, &painter, this );
@@ -707,7 +705,7 @@
      void sliderDragged( float );
 --- /dev/null
 +++ b/modules/gui/qt/util/jumpskip.cpp
-@@ -0,0 +1,530 @@
+@@ -0,0 +1,548 @@
 +/*****************************************************************************
 + * jumpskip.cpp : JumpSkip segment data for the Qt seek bar
 + *****************************************************************************
@@ -1186,18 +1184,36 @@
 +        return false;
 +    }
 +
-+    for ( size_t i = 0; i < providers.count; ++i )
++    static const char *const order[] = { "introdb", "theintrodb", "skipdb" };
++    const bool isMovie = !media.is_tv;
++    for ( size_t oi = 0; oi < sizeof( order ) / sizeof( order[0] ); ++oi )
 +    {
-+        const char *name = providers.names[i];
-+        if ( !js_provider_supports_submission( name, kind ) )
-+            continue;
-+
++        const char *name = order[oi];
 +        const QString provider = QString::fromLatin1( name );
-+        if ( jumpskipProviderKey( &config.providers, name ) == NULL )
++
++        if ( !js_provider_supports_submission( name, kind ) )
 +        {
-+            notes.append( provider + QStringLiteral( ": no api key configured" ) );
++            notes.append( provider + QStringLiteral( ": Segmenttyp nicht unterstützt" ) );
 +            continue;
 +        }
++        if ( kind == JS_SEG_POST_CREDITS && strcmp( name, "introdb" ) == 0 && !isMovie )
++        {
++            notes.append( provider + QStringLiteral( ": Post-Credits nur für Filme" ) );
++            continue;
++        }
++        if ( jumpskipProviderKey( &config.providers, name ) == NULL )
++        {
++            notes.append( provider + QStringLiteral( ": kein API-Key konfiguriert" ) );
++            continue;
++        }
++        char *payload = NULL;
++        if ( js_provider_submission_payload( name, &media, kind, start, end,
++                                             media.duration, &payload ) != 0 )
++        {
++            notes.append( provider + QStringLiteral( ": Medien-Daten unvollständig (ID, Staffel/Episode?)" ) );
++            continue;
++        }
++        free( payload );
 +
 +        candidates++;
 +

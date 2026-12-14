@@ -17,6 +17,7 @@ import sys
 import tempfile
 
 PACKAGE = "vlc-jumpskip-native"
+REVISION = os.environ.get("JS_REVISION", "js1")
 ABI_PROVIDE = "vlc-plugin-abi-3-0-0ft64"
 EXTRA_PROVIDES = [ABI_PROVIDE, "mp3-decoder"]
 
@@ -75,7 +76,7 @@ def main():
         return 1
     vlc_version = field(next(d for d in included if field(d, "Package") == "vlc"), "Version")
     architecture = field(included[0], "Architecture")
-    version = vlc_version + "+js1"
+    version = vlc_version + "+" + REVISION
 
     internal = set(names) | {ABI_PROVIDE}
 

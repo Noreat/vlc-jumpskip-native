@@ -39,7 +39,7 @@ The [latest release](https://github.com/Noreat/vlc-jumpskip-native/releases)
 ships **one package** for Ubuntu 24.04 (amd64):
 
 ```sh
-sudo apt install ./vlc-jumpskip-native_3.0.20-3build6+js1_amd64.deb
+sudo apt install ./vlc-jumpskip-native_*_amd64.deb
 ```
 
 It bundles VLC, the libraries and all plugins and declares

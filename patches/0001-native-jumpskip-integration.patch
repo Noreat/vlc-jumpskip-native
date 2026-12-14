@@ -92,7 +92,7 @@
  {
      isSliding = false;
      isJumping = false;
-@@ -169,6 +183,46 @@
+@@ -169,6 +183,50 @@
      CONNECT( hideHandleTimer, timeout(), this, hideHandle() );
      CONNECT( startAnimLoadingTimer, timeout(), this, startAnimLoading() );
      mTimeTooltip->installEventFilter( this );
@@ -136,10 +136,14 @@
 +             SIGNAL( segmentsReady( const QString &, const JumpskipSegments & ) ),
 +             this,
 +             SLOT( jumpskipReady( const QString &, const JumpskipSegments & ) ) );
++    connect( jumpskipLoader,
++             SIGNAL( suggestionsReady( const QString &, const JumpskipSegments & ) ),
++             this,
++             SLOT( jumpskipSuggestionsReady( const QString &, const JumpskipSegments & ) ) );
  }
  
  SeekSlider::~SeekSlider()
-@@ -224,6 +278,21 @@
+@@ -224,6 +282,21 @@
      }
  
      inputLength = length;
@@ -161,11 +165,12 @@
  }
  
  void SeekSlider::startSeekTimer()
-@@ -258,10 +327,309 @@
+@@ -258,10 +331,380 @@
          animLoading->stop();
          startAnimLoadingTimer->stop();
          mLoading = 0.0;
 +        jumpskipSegments.clear();
++        jumpskipSuggestions.clear();
 +        jumpskipUri.clear();
 +        jumpskipLastSkipped = -1;
          repaint();
@@ -281,6 +286,46 @@
 +    painter.restore();
 +}
 +
++void SeekSlider::jumpskipSuggestionsReady( const QString &uri,
++                                           const JumpskipSegments &suggestions )
++{
++    if ( uri != jumpskipUri )
++        return;
++    jumpskipSuggestions = suggestions;
++    update();
++}
++
++void SeekSlider::jumpskipPaintSuggestions( QPainter &painter )
++{
++    if ( jumpskipSuggestions.isEmpty() || inputLength <= 0 )
++        return;
++
++    QRect groove = jumpskipGrooveRect();
++    if ( !groove.isValid() )
++        return;
++
++    painter.save();
++    painter.setClipRect( groove );
++    const double total = inputLength;
++    for ( int i = 0; i < jumpskipSuggestions.size(); ++i ) {
++        const JumpskipSegment &segment = jumpskipSuggestions.at( i );
++        int x1 = groove.left() + int( segment.start / total * groove.width() );
++        int x2 = groove.left() + int( segment.end / total * groove.width() );
++        if ( x2 <= x1 )
++            x2 = x1 + 2;
++        QColor fill( 200, 200, 200, 45 );
++        painter.fillRect( QRect( x1, groove.top(), qMax( 1, x2 - x1 ),
++                                 groove.height() ), fill );
++        QPen pen( QColor( 220, 220, 220, 150 ) );
++        pen.setStyle( Qt::DotLine );
++        painter.setPen( pen );
++        painter.setBrush( Qt::NoBrush );
++        painter.drawRect( QRect( x1, groove.top(), qMax( 1, x2 - x1 ),
++                                 groove.height() ) );
++    }
++    painter.restore();
++}
++
 +void SeekSlider::jumpskipReady( const QString &uri, const JumpskipSegments &segments )
 +{
 +    if ( uri != jumpskipUri )
@@ -325,6 +370,22 @@
 +    QAction *submitAction = menu.addAction( tr( "Segment melden" ) );
 +    submitAction->setEnabled( draft.hasStart && draft.hasEnd && !jumpskipUri.isEmpty() );
 +
++    QMenu *suggestionMenu = NULL;
++    QList<QAction *> suggestionActions;
++    if ( !jumpskipSuggestions.isEmpty() ) {
++        suggestionMenu = menu.addMenu( tr( "Vorschlag übernehmen (vorherige Folge)" ) );
++        for ( int i = 0; i < jumpskipSuggestions.size(); ++i ) {
++            const JumpskipSegment &segment = jumpskipSuggestions.at( i );
++            QAction *action = suggestionMenu->addAction(
++                QStringLiteral( "%1: %2–%3 s" )
++                    .arg( segment.kind )
++                    .arg( segment.start, 0, 'f', 0 )
++                    .arg( segment.end, 0, 'f', 0 ) );
++            action->setData( i );
++            suggestionActions.append( action );
++        }
++    }
++
 +    QAction *hint = menu.addAction( tr( "F7 = Start, F8 = Ende" ) );
 +    hint->setEnabled( false );
 +
@@ -359,6 +420,20 @@
 +        jumpskipEditor->openPreciseDialog( this, inputLength );
 +    } else if ( chosen == submitAction ) {
 +        jumpskipSubmit();
++    } else if ( suggestionActions.contains( chosen ) ) {
++        const JumpskipSegment &segment = jumpskipSuggestions.at( chosen->data().toInt() );
++        int kind = JumpskipIntro;
++        if ( segment.kind == QLatin1String( "recap" ) )
++            kind = JumpskipRecap;
++        else if ( segment.kind == QLatin1String( "outro" ) )
++            kind = JumpskipOutro;
++        else if ( segment.kind == QLatin1String( "preview" ) )
++            kind = JumpskipPreview;
++        else if ( segment.kind == QLatin1String( "post_credits" ) )
++            kind = JumpskipPostCredits;
++        jumpskipEditor->adopt( kind, segment.start, segment.end );
++        jumpskipSuggestions.clear();
++        update();
 +    } else if ( chosen == skipAction ) {
 +        jumpskipSkip( index );
 +    } else if ( chosen == autoAction ) {
@@ -472,7 +547,7 @@
  }
  
  void SeekSlider::processReleasedButton()
-@@ -281,6 +649,11 @@
+@@ -281,6 +724,11 @@
  
  void SeekSlider::mouseReleaseEvent( QMouseEvent *event )
  {
@@ -484,7 +559,7 @@
      if ( event->button() != Qt::LeftButton && event->button() != Qt::MidButton )
      {
          QSlider::mouseReleaseEvent( event );
-@@ -292,6 +665,25 @@
+@@ -292,6 +740,25 @@
  
  void SeekSlider::mousePressEvent( QMouseEvent* event )
  {
@@ -510,7 +585,7 @@
      /* Right-click */
      if ( !isEnabled() ||
           ( event->button() != Qt::LeftButton && event->button() != Qt::MidButton )
-@@ -348,6 +740,18 @@
+@@ -348,6 +815,18 @@
  
  void SeekSlider::mouseMoveEvent( QMouseEvent *event )
  {
@@ -529,10 +604,11 @@
      if ( ! ( event->buttons() & ( Qt::LeftButton | Qt::MidButton ) ) )
      {
          /* Handle button release when mouserelease has been hijacked by popup */
-@@ -467,9 +871,16 @@
+@@ -467,9 +946,18 @@
              option.points << point.time;
          QPainter painter( this );
          style()->drawComplexControl( QStyle::CC_Slider, &option, &painter, this );
++        jumpskipPaintSuggestions( painter );
 +        jumpskipPaint( painter );
 +        jumpskipPaintDraft( painter );
      }
@@ -540,6 +616,7 @@
 +    {
          QSlider::paintEvent( ev );
 +        QPainter painter( this );
++        jumpskipPaintSuggestions( painter );
 +        jumpskipPaint( painter );
 +        jumpskipPaintDraft( painter );
 +    }
@@ -583,13 +660,14 @@
      void paintEvent(QPaintEvent *ev) Q_DECL_OVERRIDE;
  
      bool eventFilter( QObject *obj, QEvent *event ) Q_DECL_OVERRIDE;
-@@ -117,6 +123,32 @@
+@@ -117,6 +123,34 @@
      QTimer *hideHandleTimer;
      QTimer *startAnimLoadingTimer;
  
 +    /* JumpSkip segment overlay */
 +    JumpskipLoader *jumpskipLoader;
 +    JumpskipSegments jumpskipSegments;
++    JumpskipSegments jumpskipSuggestions;
 +    QString jumpskipUri;
 +    bool jumpskipAutoSkip;
 +    QSet<QString> jumpskipEnabledKinds;
@@ -605,6 +683,7 @@
 +    void jumpskipMoveStart( double delta );
 +    void jumpskipMoveEnd( double delta );
 +    void jumpskipSubmit();
++    void jumpskipPaintSuggestions( QPainter &painter );
 +    void jumpskipPaintDraft( QPainter &painter );
 +
 +    void jumpskipApplySettings();
@@ -616,17 +695,19 @@
  public slots:
      void setPosition( float, int64_t, int );
      void setSeekable( bool b ) { b_seekable = b ; }
-@@ -128,6 +160,7 @@
+@@ -128,6 +162,9 @@
      void updatePos();
      void inputUpdated( bool );
      void startAnimLoading();
 +    void jumpskipReady( const QString &uri, const JumpskipSegments &segments );
++    void jumpskipSuggestionsReady( const QString &uri,
++                                   const JumpskipSegments &suggestions );
  
  signals:
      void sliderDragged( float );
 --- /dev/null
 +++ b/modules/gui/qt/util/jumpskip.cpp
-@@ -0,0 +1,488 @@
+@@ -0,0 +1,530 @@
 +/*****************************************************************************
 + * jumpskip.cpp : JumpSkip segment data for the Qt seek bar
 + *****************************************************************************
@@ -753,15 +834,16 @@
 +void JumpskipWorker::run()
 +{
 +    JumpskipSegments segments;
++    JumpskipSegments suggestions;
 +
 +    if ( !isCancelled() )
-+        segments = load();
++        segments = load( &suggestions );
 +
 +    /* A superseded worker still reports; the loader drops the result. */
-+    emit result( m_token, m_uri, segments );
++    emit result( m_token, m_uri, segments, suggestions );
 +}
 +
-+JumpskipSegments JumpskipWorker::load()
++JumpskipSegments JumpskipWorker::load( JumpskipSegments *suggestions )
 +{
 +    JumpskipSegments output;
 +
@@ -902,6 +984,45 @@
 +    std::stable_sort( output.begin(), output.end(),
 +                      jumpskipSegmentLessThan );
 +
++    if ( suggestions != NULL && output.isEmpty() && cache != NULL &&
++         media.is_tv && media.episode > 1 )
++    {
++        js_media previous = media;
++        previous.episode = media.episode - 1;
++        js_entry entry;
++        js_entry_init( &entry );
++        if ( js_cache_lookup( cache, &previous, js_now_sec(), &entry ) != 0 )
++        {
++            double previousLength = entry.media.duration > 0.0
++                                        ? entry.media.duration
++                                        : ( m_duration > 0.0 ? m_duration : 0.0 );
++            if ( previousLength <= 0.0 && entry.segment_count > 0 )
++                previousLength = entry.segments[entry.segment_count - 1].end;
++            double length = m_duration > 0.0 ? m_duration : previousLength;
++            if ( previousLength > 0.0 && length > 0.0 )
++            {
++                for ( size_t i = 0; i < entry.segment_count; ++i )
++                {
++                    const js_segment &source = entry.segments[i];
++                    if ( !( source.end > source.start ) )
++                        continue;
++                    double startPosition = source.start / previousLength;
++                    double endPosition = source.end / previousLength;
++                    bool tail = source.kind == JS_SEG_OUTRO || source.kind == JS_SEG_PREVIEW;
++                    if ( tail && endPosition > 0.97 )
++                        endPosition = 1.0;
++                    JumpskipSegment suggestion;
++                    suggestion.kind = QString::fromLatin1( js_segment_kind_name( source.kind ) );
++                    suggestion.start = startPosition * length;
++                    suggestion.end = endPosition * length;
++                    if ( suggestion.end > suggestion.start )
++                        suggestions->append( suggestion );
++                }
++            }
++        }
++        js_entry_free( &entry );
++    }
++
 +    js_entry_free( &fresh );
 +    js_entry_free( &cached );
 +    js_cache_close( cache );
@@ -985,7 +1106,8 @@
 +}
 +
 +void JumpskipLoader::workerResult( quintptr token, const QString &uri,
-+                                   const JumpskipSegments &segments )
++                                   const JumpskipSegments &segments,
++                                   const JumpskipSegments &suggestions )
 +{
 +    {
 +        QMutexLocker locker( &m_workerMutex );
@@ -995,6 +1117,7 @@
 +    }
 +
 +    emit segmentsReady( uri, segments );
++    emit suggestionsReady( uri, suggestions );
 +}
 +
 +bool JumpskipLoader::submit( const QString &uri, js_segment_kind kind,
@@ -1117,7 +1240,7 @@
 +}
 --- /dev/null
 +++ b/modules/gui/qt/util/jumpskip.hpp
-@@ -0,0 +1,124 @@
+@@ -0,0 +1,127 @@
 +/*****************************************************************************
 + * jumpskip.hpp : JumpSkip segment data for the Qt seek bar
 + *****************************************************************************
@@ -1188,14 +1311,15 @@
 +
 +signals:
 +    void result( quintptr token, const QString &uri,
-+                 const JumpskipSegments &segments );
++                 const JumpskipSegments &segments,
++                 const JumpskipSegments &suggestions );
 +
 +protected:
 +    void run();
 +
 +private:
 +    bool isCancelled() const;
-+    JumpskipSegments load();
++    JumpskipSegments load( JumpskipSegments *suggestions );
 +
 +    quintptr    m_token;
 +    QString     m_uri;
@@ -1229,10 +1353,12 @@
 +
 +signals:
 +    void segmentsReady( const QString &uri, const JumpskipSegments &segments );
++    void suggestionsReady( const QString &uri, const JumpskipSegments &suggestions );
 +
 +private:
 +    void workerResult( quintptr token, const QString &uri,
-+                       const JumpskipSegments &segments );
++                       const JumpskipSegments &segments,
++                       const JumpskipSegments &suggestions );
 +
 +    QMutex          m_workerMutex;
 +    JumpskipWorker *m_worker;
@@ -1623,7 +1749,7 @@
 +#endif
 --- /dev/null
 +++ b/modules/gui/qt/util/jumpskipeditor.cpp
-@@ -0,0 +1,171 @@
+@@ -0,0 +1,183 @@
 +/*****************************************************************************
 + * jumpskipeditor.cpp : draft segment editor for the VLC 3 integration
 + *****************************************************************************
@@ -1728,6 +1854,18 @@
 +    emit changed();
 +}
 +
++void JumpskipEditor::adopt( int kind, double start, double end )
++{
++    if ( kind < JumpskipIntro || kind > JumpskipPostCredits || !( end > start ) )
++        return;
++    m_draft.kind = kind;
++    m_draft.start = start;
++    m_draft.end = end;
++    m_draft.hasStart = true;
++    m_draft.hasEnd = true;
++    emit changed();
++}
++
 +void JumpskipEditor::clear()
 +{
 +    m_draft = JumpskipDraft();
@@ -1797,7 +1935,7 @@
 +}
 --- /dev/null
 +++ b/modules/gui/qt/util/jumpskipeditor.hpp
-@@ -0,0 +1,65 @@
+@@ -0,0 +1,66 @@
 +/*****************************************************************************
 + * jumpskipeditor.hpp : draft segment editor for the VLC 3 integration
 + *****************************************************************************
@@ -1849,6 +1987,7 @@
 +    void moveStart( double seconds, double length );
 +    void moveEnd( double seconds, double length );
 +    void clear();
++    void adopt( int kind, double start, double end );
 +
 +    /* Precise seconds dialog; returns true when the draft changed. */
 +    bool openPreciseDialog( QWidget *parent, double length );

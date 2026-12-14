@@ -131,6 +131,17 @@ mouse. Automatic end rules when setting the start:
 
 "Segment melden" sends the draft to the configured providers.
 
+## Suggestions from the previous episode
+
+When a new episode is not cached, the integration looks up the previous
+episode of the same season (episode - 1). Its segments are shown as a pale,
+dotted "ghost" range on the timeline. Outro and preview ends are anchored to
+the current file end instead of the old runtime.
+
+The seek bar context menu offers "Vorschlag übernehmen (vorherige Folge)";
+picking an entry copies it into the draft, where it can be moved and reported
+as usual. Suggestions never skip automatically.
+
 ## Settings
 
 Open the settings dialog with a right click on the seek bar and

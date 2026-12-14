@@ -866,7 +866,7 @@
 +}
 --- /dev/null
 +++ b/modules/gui/qt/util/jumpskip.hpp
-@@ -0,0 +1,119 @@
+@@ -0,0 +1,123 @@
 +/*****************************************************************************
 + * jumpskip.hpp : JumpSkip segment data for the Qt seek bar
 + *****************************************************************************
@@ -890,6 +890,10 @@
 +#include <QMutex>
 +#include <QObject>
 +#include <QString>
++/* vlc_threads.h defines msleep() as a macro; it breaks QThread::msleep. */
++#ifdef msleep
++# undef msleep
++#endif
 +#include <QThread>
 +#include <QVector>
 +

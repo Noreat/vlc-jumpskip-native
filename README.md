@@ -33,6 +33,20 @@ context menu offers skip, automatic skipping and reporting.
 - Qt 5 development packages, libcurl development headers
 - `apt-get build-dep vlc`
 
+## Prebuilt packages
+
+Ready-to-install packages for Ubuntu 24.04 (amd64) are attached to the
+[latest release](https://github.com/Noreat/vlc-jumpskip-native/releases):
+
+```sh
+# download all assets of the release into an empty directory, then:
+sudo apt install ./*.deb
+```
+
+The packages replace the distribution's VLC packages, so install them in one
+transaction and keep a way to roll back. For other distributions or versions
+use the build script below.
+
 ## Build a .deb
 
 ```sh

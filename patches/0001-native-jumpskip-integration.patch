@@ -14,11 +14,12 @@
  libqt_plugin_la_LDFLAGS = $(AM_LDFLAGS) -rpath '$(guidir)'
  if HAVE_DARWIN
  libqt_plugin_la_LDFLAGS += -Wl,-framework,Cocoa
-@@ -124,6 +127,24 @@
+@@ -124,6 +127,25 @@
  	gui/qt/components/sout/profiles.hpp \
  	gui/qt/util/animators.cpp gui/qt/util/animators.hpp \
  	gui/qt/util/input_slider.cpp gui/qt/util/input_slider.hpp \
 +	gui/qt/util/jumpskip.cpp gui/qt/util/jumpskip.hpp \
++	gui/qt/util/jumpskip_settings.cpp gui/qt/util/jumpskip_settings.hpp \
 +	gui/qt/jumpskip/src/util.c \
 +	gui/qt/jumpskip/src/http.c \
 +	gui/qt/jumpskip/src/config.c \
@@ -39,7 +40,7 @@
  	gui/qt/util/timetooltip.cpp gui/qt/util/timetooltip.hpp \
  	gui/qt/util/customwidgets.cpp gui/qt/util/customwidgets.hpp \
  	gui/qt/util/searchlineedit.cpp gui/qt/util/searchlineedit.hpp \
-@@ -219,6 +240,7 @@
+@@ -219,6 +241,7 @@
  	gui/qt/components/sout/sout_widgets.moc.cpp \
  	gui/qt/util/animators.moc.cpp \
  	gui/qt/util/input_slider.moc.cpp \
@@ -49,11 +50,12 @@
  	gui/qt/util/searchlineedit.moc.cpp \
 --- a/modules/gui/qt/util/input_slider.cpp
 +++ b/modules/gui/qt/util/input_slider.cpp
-@@ -30,9 +30,11 @@
+@@ -30,9 +30,12 @@
  #include "qt.hpp"
  
  #include "util/input_slider.hpp"
 +#include "util/jumpskip.hpp"
++#include "util/jumpskip_settings.hpp"
  #include "util/timetooltip.hpp"
  #include "adapters/seekpoints.hpp"
  #include "input_manager.hpp"
@@ -61,7 +63,7 @@
  #include "imagehelper.hpp"
  
  #include <QPaintEvent>
-@@ -52,6 +54,12 @@
+@@ -52,6 +55,12 @@
  #include <QDebug>
  #include <QScreen>
  #include <QSequentialAnimationGroup>
@@ -74,7 +76,7 @@
  
  namespace {
      int const MIN_SLIDER_VALUE = 0;
-@@ -64,7 +72,8 @@
+@@ -64,7 +73,8 @@
  }
  
  SeekSlider::SeekSlider( intf_thread_t *p_intf, Qt::Orientation q, QWidget *_parent, bool _static )
@@ -84,11 +86,12 @@
  {
      isSliding = false;
      isJumping = false;
-@@ -169,6 +178,12 @@
+@@ -169,6 +179,13 @@
      CONNECT( hideHandleTimer, timeout(), this, hideHandle() );
      CONNECT( startAnimLoadingTimer, timeout(), this, startAnimLoading() );
      mTimeTooltip->installEventFilter( this );
 +
++    jumpskipApplySettings();
 +    jumpskipLoader = new JumpskipLoader( this );
 +    connect( jumpskipLoader,
 +             SIGNAL( segmentsReady( const QString &, const JumpskipSegments & ) ),
@@ -97,7 +100,7 @@
  }
  
  SeekSlider::~SeekSlider()
-@@ -224,6 +239,20 @@
+@@ -224,6 +241,21 @@
      }
  
      inputLength = length;
@@ -109,7 +112,8 @@
 +        int index = jumpskipSegmentAt( position );
 +        if ( index < 0 )
 +            jumpskipLastSkipped = -1;
-+        else if ( index != jumpskipLastSkipped )
++        else if ( index != jumpskipLastSkipped &&
++                  jumpskipEnabledKinds.contains( jumpskipSegments.at( index ).kind ) )
 +        {
 +            jumpskipSkip( index );
 +            jumpskipLastSkipped = index;
@@ -118,7 +122,7 @@
  }
  
  void SeekSlider::startSeekTimer()
-@@ -258,10 +287,178 @@
+@@ -258,10 +290,204 @@
          animLoading->stop();
          startAnimLoadingTimer->stop();
          mLoading = 0.0;
@@ -147,6 +151,23 @@
 +                                 input_item_GetDuration( p_item ) / 1000000.0 );
 +    }
 +    free( psz_uri );
++}
++
++void SeekSlider::jumpskipApplySettings()
++{
++    JumpskipSkipSettings settings = jumpskipLoadSkipSettings();
++    jumpskipAutoSkip = settings.autoSkip;
++    jumpskipEnabledKinds.clear();
++    if ( settings.intro )
++        jumpskipEnabledKinds.insert( QStringLiteral( "intro" ) );
++    if ( settings.recap )
++        jumpskipEnabledKinds.insert( QStringLiteral( "recap" ) );
++    if ( settings.outro )
++        jumpskipEnabledKinds.insert( QStringLiteral( "outro" ) );
++    if ( settings.preview )
++        jumpskipEnabledKinds.insert( QStringLiteral( "preview" ) );
++    if ( settings.postCredits )
++        jumpskipEnabledKinds.insert( QStringLiteral( "post_credits" ) );
 +}
 +
 +void SeekSlider::setJumpskipSegments( const JumpskipSegments &segments )
@@ -241,6 +262,8 @@
 +    int index = jumpskipSegmentAt( time / 1000000.0 );
 +
 +    QMenu menu( this );
++    QAction *settingsAction = menu.addAction( tr( "JumpSkip-Einstellungen…" ) );
++    menu.addSeparator();
 +    QAction *skipAction = menu.addAction( index >= 0
 +        ? tr( "Aktuelles Segment überspringen" )
 +        : tr( "Kein Segment an dieser Position" ) );
@@ -268,7 +291,14 @@
 +    QAction *reloadAction = menu.addAction( tr( "Segmente neu laden" ) );
 +
 +    QAction *chosen = menu.exec( event->globalPos() );
-+    if ( chosen == skipAction )
++    if ( chosen == settingsAction ) {
++        if ( jumpskipShowSettings( this ) ) {
++            jumpskipApplySettings();
++            if ( !jumpskipUri.isEmpty() )
++                jumpskipLoader->request( jumpskipUri, inputLength );
++        }
++    }
++    else if ( chosen == skipAction )
 +        jumpskipSkip( index );
 +    else if ( chosen == autoAction )
 +        jumpskipAutoSkip = autoAction->isChecked();
@@ -298,7 +328,7 @@
  }
  
  void SeekSlider::processReleasedButton()
-@@ -467,9 +664,16 @@
+@@ -467,9 +693,16 @@
              option.points << point.time;
          QPainter painter( this );
          style()->drawComplexControl( QStyle::CC_Slider, &option, &painter, this );
@@ -317,15 +347,17 @@
  void SeekSlider::hideEvent( QHideEvent * )
 --- a/modules/gui/qt/util/input_slider.hpp
 +++ b/modules/gui/qt/util/input_slider.hpp
-@@ -31,6 +31,7 @@
+@@ -31,7 +31,9 @@
  #endif
  
  #include "styles/seekstyle.hpp"
 +#include "util/jumpskip.hpp"
  
++#include <QSet>
  #include <QSlider>
  #include <QPainter>
-@@ -42,6 +43,7 @@
+ #include <QTime>
+@@ -42,6 +44,7 @@
  class QWheelEvent;
  class QHideEvent;
  class QTimer;
@@ -333,7 +365,7 @@
  class SeekPoints;
  class QPropertyAnimation;
  class QCommonStyle;
-@@ -59,6 +61,7 @@
+@@ -59,6 +62,7 @@
                  bool _classic = false );
      virtual ~SeekSlider();
      void setChapters( SeekPoints * );
@@ -341,7 +373,7 @@
  
  protected:
      void mouseMoveEvent( QMouseEvent *event ) Q_DECL_OVERRIDE;
-@@ -68,6 +71,7 @@
+@@ -68,6 +72,7 @@
      void enterEvent( QEvent * ) Q_DECL_OVERRIDE;
      void leaveEvent( QEvent * ) Q_DECL_OVERRIDE;
      void hideEvent( QHideEvent * ) Q_DECL_OVERRIDE;
@@ -349,7 +381,7 @@
      void paintEvent(QPaintEvent *ev) Q_DECL_OVERRIDE;
  
      bool eventFilter( QObject *obj, QEvent *event ) Q_DECL_OVERRIDE;
-@@ -117,6 +121,17 @@
+@@ -117,6 +122,20 @@
      QTimer *hideHandleTimer;
      QTimer *startAnimLoadingTimer;
  
@@ -358,7 +390,10 @@
 +    JumpskipSegments jumpskipSegments;
 +    QString jumpskipUri;
 +    bool jumpskipAutoSkip;
++    QSet<QString> jumpskipEnabledKinds;
 +    int jumpskipLastSkipped;
++
++    void jumpskipApplySettings();
 +
 +    int jumpskipSegmentAt( double seconds ) const;
 +    void jumpskipPaint( QPainter &painter );
@@ -367,7 +402,7 @@
  public slots:
      void setPosition( float, int64_t, int );
      void setSeekable( bool b ) { b_seekable = b ; }
-@@ -128,6 +143,7 @@
+@@ -128,6 +147,7 @@
      void updatePos();
      void inputUpdated( bool );
      void startAnimLoading();
@@ -988,5 +1023,384 @@
 +    quintptr        m_currentToken;
 +    quintptr        m_nextToken;
 +};
++
++#endif
+--- /dev/null
++++ b/modules/gui/qt/util/jumpskip_settings.cpp
+@@ -0,0 +1,332 @@
++/*****************************************************************************
++ * jumpskip_settings.cpp : JumpSkip configuration dialog
++ *****************************************************************************
++ * Copyright (C) 2026 the vlc-jumpskip-native authors
++ *
++ * This program is free software; you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License as published by the Free
++ * Software Foundation; either version 2 of the License, or (at your option)
++ * any later version.
++ *****************************************************************************/
++
++#ifdef HAVE_CONFIG_H
++# include "config.h"
++#endif
++
++#include "jumpskip_settings.hpp"
++
++#include <QCheckBox>
++#include <QDialog>
++#include <QGroupBox>
++#include <QDialogButtonBox>
++#include <QDir>
++#include <QFile>
++#include <QFileInfo>
++#include <QFormLayout>
++#include <QLabel>
++#include <QLineEdit>
++#include <QMap>
++#include <QSpinBox>
++#include <QTextStream>
++#include <QVBoxLayout>
++
++namespace {
++
++struct Settings {
++    bool    skipAuto;
++    bool    skipIntro;
++    bool    skipRecap;
++    bool    skipOutro;
++    bool    skipPreview;
++    bool    skipPostCredits;
++    QString introdbKey;
++    QString theintrodbKey;
++    QString skipdbKey;
++    QString tmdbKey;
++    QString priorityTv;
++    QString priorityMovie;
++    QString priorityAnime;
++    QString cacheDir;
++    int     timeout;
++    int     ttlDays;
++    int     emptyTtlDays;
++};
++
++QString configPath()
++{
++    QString base = QString::fromLocal8Bit( qgetenv( "XDG_CONFIG_HOME" ) );
++    if ( base.isEmpty() )
++        base = QDir::homePath() + QStringLiteral( "/.config" );
++    return base + QStringLiteral( "/vlc-jumpskip/config.ini" );
++}
++
++Settings loadSettings()
++{
++    Settings settings;
++    settings.priorityTv = QStringLiteral( "introdb,theintrodb,skipdb" );
++    settings.priorityMovie = QStringLiteral( "introdb,theintrodb,skipdb" );
++    settings.priorityAnime = QStringLiteral( "aniskip,introdb,theintrodb,skipdb" );
++    settings.timeout = 8;
++    settings.ttlDays = 30;
++    settings.emptyTtlDays = 3;
++    settings.skipAuto = false;
++    settings.skipIntro = true;
++    settings.skipRecap = true;
++    settings.skipOutro = true;
++    settings.skipPreview = false;
++    settings.skipPostCredits = false;
++
++    QFile file( configPath() );
++    if ( !file.open( QIODevice::ReadOnly | QIODevice::Text ) )
++        return settings;
++
++    QString section;
++    QTextStream stream( &file );
++    while ( !stream.atEnd() ) {
++        QString line = stream.readLine().trimmed();
++        if ( line.isEmpty() || line.startsWith( QLatin1Char( '#' ) ) ||
++             line.startsWith( QLatin1Char( ';' ) ) )
++            continue;
++        if ( line.startsWith( QLatin1Char( '[' ) ) && line.endsWith( QLatin1Char( ']' ) ) ) {
++            section = line.mid( 1, line.size() - 2 ).trimmed();
++            continue;
++        }
++        int equals = line.indexOf( QLatin1Char( '=' ) );
++        if ( equals < 0 )
++            continue;
++        QString key = line.left( equals ).trimmed();
++        QString value = line.mid( equals + 1 ).trimmed();
++        if ( section == QLatin1String( "providers" ) ) {
++            if ( key == QLatin1String( "introdb_key" ) )
++                settings.introdbKey = value;
++            else if ( key == QLatin1String( "theintrodb_key" ) )
++                settings.theintrodbKey = value;
++            else if ( key == QLatin1String( "skipdb_key" ) )
++                settings.skipdbKey = value;
++            else if ( key == QLatin1String( "tmdb_key" ) )
++                settings.tmdbKey = value;
++            else if ( key == QLatin1String( "priority_tv" ) )
++                settings.priorityTv = value;
++            else if ( key == QLatin1String( "priority_movie" ) )
++                settings.priorityMovie = value;
++            else if ( key == QLatin1String( "priority_anime" ) )
++                settings.priorityAnime = value;
++            else if ( key == QLatin1String( "timeout_sec" ) )
++                settings.timeout = value.toInt();
++        } else if ( section == QLatin1String( "skip" ) ) {
++            if ( key == QLatin1String( "auto_skip" ) ) {
++                settings.skipAuto = value == QLatin1String( "yes" ) ||
++                                    value == QLatin1String( "true" ) ||
++                                    value == QLatin1String( "1" );
++            } else if ( key == QLatin1String( "types" ) ) {
++                settings.skipIntro = settings.skipRecap = settings.skipOutro = false;
++                settings.skipPreview = settings.skipPostCredits = false;
++                for ( const QString &token : value.split( QLatin1Char( ',' ) ) ) {
++                    QString type = token.trimmed().toLower();
++                    type.replace( QLatin1Char( '-' ), QLatin1Char( '_' ) );
++                    if ( type == QLatin1String( "intro" ) )
++                        settings.skipIntro = true;
++                    else if ( type == QLatin1String( "recap" ) )
++                        settings.skipRecap = true;
++                    else if ( type == QLatin1String( "outro" ) )
++                        settings.skipOutro = true;
++                    else if ( type == QLatin1String( "preview" ) )
++                        settings.skipPreview = true;
++                    else if ( type == QLatin1String( "post_credits" ) )
++                        settings.skipPostCredits = true;
++                }
++            }
++        } else if ( section == QLatin1String( "cache" ) ) {
++            if ( key == QLatin1String( "dir" ) )
++                settings.cacheDir = value;
++            else if ( key == QLatin1String( "ttl_days" ) )
++                settings.ttlDays = value.toInt();
++            else if ( key == QLatin1String( "empty_ttl_days" ) )
++                settings.emptyTtlDays = value.toInt();
++        }
++    }
++    return settings;
++}
++
++void writeValue( QTextStream &stream, const QString &key, const QString &value )
++{
++    stream << key << '=' << value << '\n';
++}
++
++bool saveSettings( const Settings &settings )
++{
++    QString path = configPath();
++    QDir().mkpath( QFileInfo( path ).absolutePath() );
++
++    QFile file( path );
++    if ( !file.open( QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text ) )
++        return false;
++
++    QTextStream stream( &file );
++    stream << "# JumpSkip configuration (edited in VLC)\n\n";
++    stream << "[providers]\n";
++    writeValue( stream, QStringLiteral( "introdb_key" ), settings.introdbKey );
++    writeValue( stream, QStringLiteral( "theintrodb_key" ), settings.theintrodbKey );
++    writeValue( stream, QStringLiteral( "skipdb_key" ), settings.skipdbKey );
++    writeValue( stream, QStringLiteral( "tmdb_key" ), settings.tmdbKey );
++    writeValue( stream, QStringLiteral( "priority_tv" ), settings.priorityTv );
++    writeValue( stream, QStringLiteral( "priority_movie" ), settings.priorityMovie );
++    writeValue( stream, QStringLiteral( "priority_anime" ), settings.priorityAnime );
++    writeValue( stream, QStringLiteral( "timeout_sec" ), QString::number( settings.timeout ) );
++    stream << "\n[cache]\n";
++    writeValue( stream, QStringLiteral( "dir" ), settings.cacheDir );
++    writeValue( stream, QStringLiteral( "ttl_days" ), QString::number( settings.ttlDays ) );
++    writeValue( stream, QStringLiteral( "empty_ttl_days" ), QString::number( settings.emptyTtlDays ) );
++    stream << "\n[skip]\n";
++    writeValue( stream, QStringLiteral( "auto_skip" ), settings.skipAuto ? QStringLiteral( "yes" ) : QStringLiteral( "no" ) );
++    QStringList types;
++    if ( settings.skipIntro )
++        types << QStringLiteral( "intro" );
++    if ( settings.skipRecap )
++        types << QStringLiteral( "recap" );
++    if ( settings.skipOutro )
++        types << QStringLiteral( "outro" );
++    if ( settings.skipPreview )
++        types << QStringLiteral( "preview" );
++    if ( settings.skipPostCredits )
++        types << QStringLiteral( "post_credits" );
++    writeValue( stream, QStringLiteral( "types" ), types.join( QLatin1Char( ',' ) ) );
++    writeValue( stream, QStringLiteral( "epsilon" ), QStringLiteral( "1.0" ) );
++    stream.flush();
++    return stream.status() == QTextStream::Ok;
++}
++
++} /* namespace */
++
++JumpskipSkipSettings jumpskipLoadSkipSettings()
++{
++    const Settings settings = loadSettings();
++    JumpskipSkipSettings result;
++    result.autoSkip = settings.skipAuto;
++    result.intro = settings.skipIntro;
++    result.recap = settings.skipRecap;
++    result.outro = settings.skipOutro;
++    result.preview = settings.skipPreview;
++    result.postCredits = settings.skipPostCredits;
++    return result;
++}
++
++bool jumpskipShowSettings( QWidget *parent )
++{
++    Settings settings = loadSettings();
++
++    QDialog dialog( parent );
++    dialog.setWindowTitle( QStringLiteral( "JumpSkip-Einstellungen" ) );
++
++    QVBoxLayout *layout = new QVBoxLayout( &dialog );
++    QLabel *intro = new QLabel(
++        QStringLiteral( "API-Keys werden nur zum Melden von Segmenten benötigt. "
++                        "Lesen und Überspringen funktioniert ohne." ), &dialog );
++    intro->setWordWrap( true );
++    layout->addWidget( intro );
++
++    QFormLayout *form = new QFormLayout;
++
++    QLineEdit *introdb = new QLineEdit( settings.introdbKey, &dialog );
++    QLineEdit *theintrodb = new QLineEdit( settings.theintrodbKey, &dialog );
++    QLineEdit *skipdb = new QLineEdit( settings.skipdbKey, &dialog );
++    QLineEdit *tmdb = new QLineEdit( settings.tmdbKey, &dialog );
++    for ( QLineEdit *edit : { introdb, theintrodb, skipdb, tmdb } ) {
++        edit->setEchoMode( QLineEdit::Password );
++        edit->setPlaceholderText( QStringLiteral( "leer = kein Key" ) );
++    }
++
++    QLineEdit *priorityTv = new QLineEdit( settings.priorityTv, &dialog );
++    QLineEdit *priorityMovie = new QLineEdit( settings.priorityMovie, &dialog );
++    QLineEdit *priorityAnime = new QLineEdit( settings.priorityAnime, &dialog );
++    QLineEdit *cacheDir = new QLineEdit( settings.cacheDir, &dialog );
++    cacheDir->setPlaceholderText( QStringLiteral( "leer = ~/.cache/vlc-jumpskip" ) );
++
++    QSpinBox *timeout = new QSpinBox( &dialog );
++    timeout->setRange( 1, 60 );
++    timeout->setSuffix( QStringLiteral( " s" ) );
++    timeout->setValue( settings.timeout > 0 ? settings.timeout : 8 );
++
++    QSpinBox *ttlDays = new QSpinBox( &dialog );
++    ttlDays->setRange( 0, 3650 );
++    ttlDays->setSpecialValueText( QStringLiteral( "nie" ) );
++    ttlDays->setSuffix( QStringLiteral( " Tage" ) );
++    ttlDays->setValue( settings.ttlDays );
++
++    QSpinBox *emptyTtlDays = new QSpinBox( &dialog );
++    emptyTtlDays->setRange( 0, 3650 );
++    emptyTtlDays->setSpecialValueText( QStringLiteral( "wie oben" ) );
++    emptyTtlDays->setSuffix( QStringLiteral( " Tage" ) );
++    emptyTtlDays->setValue( settings.emptyTtlDays );
++
++    form->addRow( QStringLiteral( "IntroDB API-Key:" ), introdb );
++    form->addRow( QStringLiteral( "TheIntroDB API-Key:" ), theintrodb );
++    form->addRow( QStringLiteral( "SkipDB API-Key:" ), skipdb );
++    form->addRow( QStringLiteral( "TMDb API-Key:" ), tmdb );
++    form->addRow( QStringLiteral( "Priorität Serien:" ), priorityTv );
++    form->addRow( QStringLiteral( "Priorität Filme:" ), priorityMovie );
++    form->addRow( QStringLiteral( "Priorität Anime:" ), priorityAnime );
++    form->addRow( QStringLiteral( "Cache-Verzeichnis:" ), cacheDir );
++    form->addRow( QStringLiteral( "Provider-Timeout:" ), timeout );
++    form->addRow( QStringLiteral( "Cache-TTL:" ), ttlDays );
++    form->addRow( QStringLiteral( "TTL ohne Treffer:" ), emptyTtlDays );
++    layout->addLayout( form );
++
++    QGroupBox *skipGroup = new QGroupBox( QStringLiteral( "Automatisch überspringen" ), &dialog );
++    QVBoxLayout *skipLayout = new QVBoxLayout( skipGroup );
++    QCheckBox *skipAuto = new QCheckBox(
++        QStringLiteral( "Intros und andere Segmente automatisch überspringen" ), skipGroup );
++    skipAuto->setChecked( settings.skipAuto );
++    skipLayout->addWidget( skipAuto );
++    QCheckBox *skipIntro = new QCheckBox( QStringLiteral( "Intro" ), skipGroup );
++    QCheckBox *skipRecap = new QCheckBox( QStringLiteral( "Recap" ), skipGroup );
++    QCheckBox *skipOutro = new QCheckBox( QStringLiteral( "Outro" ), skipGroup );
++    QCheckBox *skipPreview = new QCheckBox( QStringLiteral( "Preview" ), skipGroup );
++    QCheckBox *skipPost = new QCheckBox( QStringLiteral( "Post-Credits" ), skipGroup );
++    skipIntro->setChecked( settings.skipIntro );
++    skipRecap->setChecked( settings.skipRecap );
++    skipOutro->setChecked( settings.skipOutro );
++    skipPreview->setChecked( settings.skipPreview );
++    skipPost->setChecked( settings.skipPostCredits );
++    for ( QCheckBox *box : { skipIntro, skipRecap, skipOutro, skipPreview, skipPost } ) {
++        box->setEnabled( settings.skipAuto );
++        skipLayout->addWidget( box );
++        QObject::connect( skipAuto, &QCheckBox::toggled, box, &QWidget::setEnabled );
++    }
++    layout->addWidget( skipGroup );
++
++    QLabel *path = new QLabel(
++        QStringLiteral( "Datei: %1" ).arg( QDir::toNativeSeparators( configPath() ) ),
++        &dialog );
++    path->setWordWrap( true );
++    layout->addWidget( path );
++
++    QDialogButtonBox *buttons =
++        new QDialogButtonBox( QDialogButtonBox::Save | QDialogButtonBox::Cancel, &dialog );
++    QObject::connect( buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept );
++    QObject::connect( buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject );
++    layout->addWidget( buttons );
++
++    if ( dialog.exec() != QDialog::Accepted )
++        return false;
++
++    Settings updated;
++    updated.introdbKey = introdb->text().trimmed();
++    updated.theintrodbKey = theintrodb->text().trimmed();
++    updated.skipdbKey = skipdb->text().trimmed();
++    updated.tmdbKey = tmdb->text().trimmed();
++    updated.priorityTv = priorityTv->text().trimmed();
++    updated.priorityMovie = priorityMovie->text().trimmed();
++    updated.priorityAnime = priorityAnime->text().trimmed();
++    updated.cacheDir = cacheDir->text().trimmed();
++    updated.timeout = timeout->value();
++    updated.ttlDays = ttlDays->value();
++    updated.emptyTtlDays = emptyTtlDays->value();
++    updated.skipAuto = skipAuto->isChecked();
++    updated.skipIntro = skipIntro->isChecked();
++    updated.skipRecap = skipRecap->isChecked();
++    updated.skipOutro = skipOutro->isChecked();
++    updated.skipPreview = skipPreview->isChecked();
++    updated.skipPostCredits = skipPost->isChecked();
++    return saveSettings( updated );
++}
+--- /dev/null
++++ b/modules/gui/qt/util/jumpskip_settings.hpp
+@@ -0,0 +1,41 @@
++/*****************************************************************************
++ * jumpskip_settings.hpp : JumpSkip configuration dialog
++ *****************************************************************************
++ * Copyright (C) 2026 the vlc-jumpskip-native authors
++ *
++ * This program is free software; you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License as published by the Free
++ * Software Foundation; either version 2 of the License, or (at your option)
++ * any later version.
++ *****************************************************************************/
++
++#ifndef VLC_QT_JUMPSKIP_SETTINGS_HPP_
++#define VLC_QT_JUMPSKIP_SETTINGS_HPP_
++
++class QWidget;
++
++struct JumpskipSkipSettings
++{
++    bool autoSkip;
++    bool intro;
++    bool recap;
++    bool outro;
++    bool preview;
++    bool postCredits;
++
++    JumpskipSkipSettings()
++        : autoSkip( false ), intro( true ), recap( true ), outro( true ),
++          preview( false ), postCredits( false ) {}
++};
++
++/* Reads [skip] auto_skip/types from the config file. */
++JumpskipSkipSettings jumpskipLoadSkipSettings();
++
++/*
++ * Shows the JumpSkip settings dialog (API keys, provider priorities, cache
++ * TTL) and writes ~/.config/vlc-jumpskip/config.ini on accept.
++ * Returns true when the file was saved.
++ */
++bool jumpskipShowSettings( QWidget *parent );
 +
 +#endif

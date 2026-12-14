@@ -12,6 +12,7 @@ context menu offers skip, automatic skipping and reporting.
 - **Colored segments on VLC's own seek bar** (inside the groove):
   intro amber, recap blue, outro red, preview green, post-credits violet.
 - **Seek bar context menu**:
+  - "JumpSkip-Einstellungen…" (API keys, priorities, cache TTL)
   - "Aktuelles Segment überspringen"
   - "Automatisch überspringen" (toggle, off by default)
   - "Segmente neu laden"
@@ -101,6 +102,28 @@ stored with the usual TTL, so playback stays offline-capable afterwards.
 - [vlc-jumpskip-qt](https://github.com/Noreat/vlc-jumpskip-qt) — the earlier
   variant that called `jumpskipctl` as a subprocess. This repository replaces
   it with the in-process implementation.
+
+## Settings
+
+Open the settings dialog with a right click on the seek bar and
+"JumpSkip-Einstellungen…". It edits the same file as the CLI:
+
+- IntroDB, TheIntroDB, SkipDB and TMDb API keys (only needed for reporting)
+- provider priority for series, movies and anime
+- provider timeout, cache TTL, "no match" TTL and the cache directory
+- **automatic skipping** on/off plus the segment types to skip
+  (intro, recap, outro, preview, post-credits)
+
+Changes apply to the next load; saving also reloads the current file.
+
+## Why is this not a plugin for the installed VLC?
+
+The integration patches VLC's Qt interface at source level. It relies on the
+`SeekSlider` implementation and the input API of VLC 3.0.x. VLC 4 rewrote the
+interface in QML, and 3.0.21/distribution builds can carry different Qt files,
+so a patch has to be rebased for each target. That is why the single .deb ships
+VLC itself: it is a self-contained build, not an add-on for an arbitrary
+installed player.
 
 ## Limitations
 

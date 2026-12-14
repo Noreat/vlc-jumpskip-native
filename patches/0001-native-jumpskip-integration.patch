@@ -105,7 +105,7 @@
 +    if ( jumpskipAutoSkip && !isSliding && inputLength > 0 &&
 +         !jumpskipSegments.isEmpty() )
 +    {
-+        double position = pos * inputLength / 1000.0;
++        double position = pos * inputLength;
 +        int index = jumpskipSegmentAt( position );
 +        if ( index < 0 )
 +            jumpskipLastSkipped = -1;
@@ -174,7 +174,7 @@
 +    if ( !p_input )
 +        return;
 +    const JumpskipSegment &segment = jumpskipSegments.at( index );
-+    var_SetInteger( p_input, "time", (int64_t)( segment.end * 1000.0 ) );
++    var_SetInteger( p_input, "time", (int64_t)( segment.end * 1000000.0 ) );
 +}
 +
 +void SeekSlider::jumpskipPaint( QPainter &painter )
@@ -195,7 +195,7 @@
 +    painter.save();
 +    painter.setClipRect( groove );
 +    int barHeight = qMax( 3, groove.height() / 3 );
-+    double total = inputLength / 1000.0;
++    double total = inputLength;
 +    for ( int i = 0; i < jumpskipSegments.size(); ++i ) {
 +        const JumpskipSegment &segment = jumpskipSegments.at( i );
 +        double from = qBound( 0.0, segment.start / total, 1.0 );
@@ -238,7 +238,7 @@
 +
 +    input_thread_t *p_input = THEMIM->getInput();
 +    int64_t time = p_input ? var_GetInteger( p_input, "time" ) : 0;
-+    int index = jumpskipSegmentAt( time / 1000.0 );
++    int index = jumpskipSegmentAt( time / 1000000.0 );
 +
 +    QMenu menu( this );
 +    QAction *skipAction = menu.addAction( index >= 0
@@ -273,10 +273,10 @@
 +    else if ( chosen == autoAction )
 +        jumpskipAutoSkip = autoAction->isChecked();
 +    else if ( chosen == reloadAction && !jumpskipUri.isEmpty() )
-+        jumpskipLoader->request( jumpskipUri, inputLength / 1000.0 );
++        jumpskipLoader->request( jumpskipUri, inputLength );
 +    else if ( chosen && reportActions.contains( chosen ) ) {
-+        double start = time / 1000.0;
-+        double total = inputLength > 0 ? inputLength / 1000.0 : start + 3600.0;
++        double start = time / 1000000.0;
++        double total = inputLength > 0 ? inputLength : start + 3600.0;
 +        bool ok = false;
 +        double end = QInputDialog::getDouble( this, tr( "Segment melden" ),
 +            tr( "Ende in Sekunden:" ), qMin( start + 30.0, total ),

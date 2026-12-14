@@ -1,0 +1,988 @@
+--- a/modules/gui/qt/Makefile.am
++++ b/modules/gui/qt/Makefile.am
+@@ -12,9 +12,12 @@
+ SUFFIXES += .ui .h .hpp .moc.cpp
+ 
+ libqt_plugin_la_CPPFLAGS = $(AM_CPPFLAGS) \
++	-I$(srcdir)/gui/qt/jumpskip/include \
++	-I$(srcdir)/gui/qt/jumpskip/third_party \
++	-DJSMN_STATIC \
+ 	-I$(srcdir)/gui/qt -I$(builddir)/gui/qt
+ libqt_plugin_la_CXXFLAGS = $(AM_CXXFLAGS) $(QT_CFLAGS) $(CXXFLAGS_qt)
+-libqt_plugin_la_LIBADD = $(QT_LIBS) $(LIBS_qt) $(LIBM)
++libqt_plugin_la_LIBADD = $(QT_LIBS) $(LIBS_qt) $(LIBM) -lcurl
+ libqt_plugin_la_LDFLAGS = $(AM_LDFLAGS) -rpath '$(guidir)'
+ if HAVE_DARWIN
+ libqt_plugin_la_LDFLAGS += -Wl,-framework,Cocoa
+@@ -124,6 +127,24 @@
+ 	gui/qt/components/sout/profiles.hpp \
+ 	gui/qt/util/animators.cpp gui/qt/util/animators.hpp \
+ 	gui/qt/util/input_slider.cpp gui/qt/util/input_slider.hpp \
++	gui/qt/util/jumpskip.cpp gui/qt/util/jumpskip.hpp \
++	gui/qt/jumpskip/src/util.c \
++	gui/qt/jumpskip/src/http.c \
++	gui/qt/jumpskip/src/config.c \
++	gui/qt/jumpskip/src/media.c \
++	gui/qt/jumpskip/src/segment.c \
++	gui/qt/jumpskip/src/cache.c \
++	gui/qt/jumpskip/src/providers.c \
++	gui/qt/jumpskip/src/resolve.c \
++	gui/qt/jumpskip/third_party/jsmn.h \
++	gui/qt/jumpskip/include/jumpskip/cache.h \
++	gui/qt/jumpskip/include/jumpskip/config.h \
++	gui/qt/jumpskip/include/jumpskip/http.h \
++	gui/qt/jumpskip/include/jumpskip/media.h \
++	gui/qt/jumpskip/include/jumpskip/providers.h \
++	gui/qt/jumpskip/include/jumpskip/resolve.h \
++	gui/qt/jumpskip/include/jumpskip/segment.h \
++	gui/qt/jumpskip/include/jumpskip/util.h \
+ 	gui/qt/util/timetooltip.cpp gui/qt/util/timetooltip.hpp \
+ 	gui/qt/util/customwidgets.cpp gui/qt/util/customwidgets.hpp \
+ 	gui/qt/util/searchlineedit.cpp gui/qt/util/searchlineedit.hpp \
+@@ -219,6 +240,7 @@
+ 	gui/qt/components/sout/sout_widgets.moc.cpp \
+ 	gui/qt/util/animators.moc.cpp \
+ 	gui/qt/util/input_slider.moc.cpp \
++	gui/qt/util/jumpskip.moc.cpp \
+ 	gui/qt/util/timetooltip.moc.cpp \
+ 	gui/qt/util/customwidgets.moc.cpp \
+ 	gui/qt/util/searchlineedit.moc.cpp \
+--- a/modules/gui/qt/util/input_slider.cpp
++++ b/modules/gui/qt/util/input_slider.cpp
+@@ -30,9 +30,11 @@
+ #include "qt.hpp"
+ 
+ #include "util/input_slider.hpp"
++#include "util/jumpskip.hpp"
+ #include "util/timetooltip.hpp"
+ #include "adapters/seekpoints.hpp"
+ #include "input_manager.hpp"
++#include <vlc_input_item.h>
+ #include "imagehelper.hpp"
+ 
+ #include <QPaintEvent>
+@@ -52,6 +54,12 @@
+ #include <QDebug>
+ #include <QScreen>
+ #include <QSequentialAnimationGroup>
++#include <cstdlib>
++#include <QMenu>
++#include <QAction>
++#include <QContextMenuEvent>
++#include <QInputDialog>
++#include <QMessageBox>
+ 
+ namespace {
+     int const MIN_SLIDER_VALUE = 0;
+@@ -64,7 +72,8 @@
+ }
+ 
+ SeekSlider::SeekSlider( intf_thread_t *p_intf, Qt::Orientation q, QWidget *_parent, bool _static )
+-          : QSlider( q, _parent ), p_intf( p_intf ), b_classic( _static ), animLoading( NULL )
++          : QSlider( q, _parent ), p_intf( p_intf ), b_classic( _static ), animLoading( NULL ),
++   jumpskipLoader( NULL ), jumpskipAutoSkip( false ), jumpskipLastSkipped( -1 )
+ {
+     isSliding = false;
+     isJumping = false;
+@@ -169,6 +178,12 @@
+     CONNECT( hideHandleTimer, timeout(), this, hideHandle() );
+     CONNECT( startAnimLoadingTimer, timeout(), this, startAnimLoading() );
+     mTimeTooltip->installEventFilter( this );
++
++    jumpskipLoader = new JumpskipLoader( this );
++    connect( jumpskipLoader,
++             SIGNAL( segmentsReady( const QString &, const JumpskipSegments & ) ),
++             this,
++             SLOT( jumpskipReady( const QString &, const JumpskipSegments & ) ) );
+ }
+ 
+ SeekSlider::~SeekSlider()
+@@ -224,6 +239,20 @@
+     }
+ 
+     inputLength = length;
++
++    if ( jumpskipAutoSkip && !isSliding && inputLength > 0 &&
++         !jumpskipSegments.isEmpty() )
++    {
++        double position = pos * inputLength / 1000.0;
++        int index = jumpskipSegmentAt( position );
++        if ( index < 0 )
++            jumpskipLastSkipped = -1;
++        else if ( index != jumpskipLastSkipped )
++        {
++            jumpskipSkip( index );
++            jumpskipLastSkipped = index;
++        }
++    }
+ }
+ 
+ void SeekSlider::startSeekTimer()
+@@ -258,10 +287,178 @@
+         animLoading->stop();
+         startAnimLoadingTimer->stop();
+         mLoading = 0.0;
++        jumpskipSegments.clear();
++        jumpskipUri.clear();
++        jumpskipLastSkipped = -1;
+         repaint();
++        return;
+     }
+-    else if ( f_buffering == 0.0 && !isEnabled() )
++
++    if ( f_buffering == 0.0 && !isEnabled() )
+         startAnimLoadingTimer->start();
++
++    /* Ask the embedded JumpSkip library for the segments of the new input. */
++    input_thread_t *p_input = THEMIM->getInput();
++    if ( !p_input )
++        return;
++    input_item_t *p_item = input_GetItem( p_input );
++    char *psz_uri = p_item ? input_item_GetURI( p_item ) : NULL;
++    if ( psz_uri && *psz_uri ) {
++        jumpskipUri = QString::fromUtf8( psz_uri );
++        /* vlc_tick_t (input_item_GetDuration) is microseconds; the C library
++         * expects seconds. 0 means "length unknown". */
++        jumpskipLoader->request( jumpskipUri,
++                                 input_item_GetDuration( p_item ) / 1000000.0 );
++    }
++    free( psz_uri );
++}
++
++void SeekSlider::setJumpskipSegments( const JumpskipSegments &segments )
++{
++    jumpskipSegments = segments;
++    jumpskipLastSkipped = -1;
++    update();
++}
++
++int SeekSlider::jumpskipSegmentAt( double seconds ) const
++{
++    for ( int i = 0; i < jumpskipSegments.size(); ++i ) {
++        const JumpskipSegment &segment = jumpskipSegments.at( i );
++        if ( seconds >= segment.start && seconds < segment.end )
++            return i;
++    }
++    return -1;
++}
++
++void SeekSlider::jumpskipSkip( int index )
++{
++    if ( index < 0 || index >= jumpskipSegments.size() )
++        return;
++    input_thread_t *p_input = THEMIM->getInput();
++    if ( !p_input )
++        return;
++    const JumpskipSegment &segment = jumpskipSegments.at( index );
++    var_SetInteger( p_input, "time", (int64_t)( segment.end * 1000.0 ) );
++}
++
++void SeekSlider::jumpskipPaint( QPainter &painter )
++{
++    if ( jumpskipSegments.isEmpty() || inputLength <= 0 )
++        return;
++
++    QStyleOptionSlider option;
++    option.initFrom( this );
++    option.orientation = orientation();
++    option.minimum = minimum();
++    option.maximum = maximum();
++    QRect groove = style()->subControlRect( QStyle::CC_Slider, &option,
++                                            QStyle::SC_SliderGroove, this );
++    if ( !groove.isValid() )
++        return;
++
++    painter.save();
++    painter.setClipRect( groove );
++    int barHeight = qMax( 3, groove.height() / 3 );
++    double total = inputLength / 1000.0;
++    for ( int i = 0; i < jumpskipSegments.size(); ++i ) {
++        const JumpskipSegment &segment = jumpskipSegments.at( i );
++        double from = qBound( 0.0, segment.start / total, 1.0 );
++        double to = qBound( 0.0, segment.end / total, 1.0 );
++        int x1 = groove.left() + (int)( from * groove.width() );
++        int x2 = groove.left() + (int)( to * groove.width() );
++        if ( x2 <= x1 )
++            x2 = x1 + 1;
++        QColor color;
++        if ( segment.kind == QLatin1String( "intro" ) )
++            color = QColor( 224, 160, 48, 210 );
++        else if ( segment.kind == QLatin1String( "recap" ) )
++            color = QColor( 74, 128, 208, 210 );
++        else if ( segment.kind == QLatin1String( "outro" ) )
++            color = QColor( 208, 80, 80, 210 );
++        else if ( segment.kind == QLatin1String( "preview" ) )
++            color = QColor( 80, 160, 80, 210 );
++        else
++            color = QColor( 128, 80, 176, 210 );
++        painter.fillRect( QRect( x1, groove.bottom() - barHeight + 1,
++                                 qMax( 1, x2 - x1 ), barHeight ), color );
++    }
++    painter.restore();
++}
++
++void SeekSlider::jumpskipReady( const QString &uri, const JumpskipSegments &segments )
++{
++    if ( uri != jumpskipUri )
++        return;
++    setJumpskipSegments( segments );
++    update();
++}
++
++void SeekSlider::contextMenuEvent( QContextMenuEvent *event )
++{
++    if ( jumpskipSegments.isEmpty() ) {
++        QSlider::contextMenuEvent( event );
++        return;
++    }
++
++    input_thread_t *p_input = THEMIM->getInput();
++    int64_t time = p_input ? var_GetInteger( p_input, "time" ) : 0;
++    int index = jumpskipSegmentAt( time / 1000.0 );
++
++    QMenu menu( this );
++    QAction *skipAction = menu.addAction( index >= 0
++        ? tr( "Aktuelles Segment überspringen" )
++        : tr( "Kein Segment an dieser Position" ) );
++    skipAction->setEnabled( index >= 0 );
++    QAction *autoAction = menu.addAction( tr( "Automatisch überspringen" ) );
++    autoAction->setCheckable( true );
++    autoAction->setChecked( jumpskipAutoSkip );
++    QMenu *reportMenu = menu.addMenu( tr( "Segment melden" ) );
++    struct ReportKind { const char *label; int kind; };
++    static const ReportKind reportKinds[] = {
++        { "Intro", JS_SEG_INTRO },
++        { "Recap", JS_SEG_RECAP },
++        { "Outro", JS_SEG_OUTRO },
++        { "Preview", JS_SEG_PREVIEW },
++        { "Post-Credits", JS_SEG_POST_CREDITS },
++    };
++    QList<QAction *> reportActions;
++    for ( size_t i = 0; i < sizeof( reportKinds ) / sizeof( reportKinds[0] ); ++i ) {
++        QAction *action = reportMenu->addAction( tr( reportKinds[i].label ) );
++        action->setData( reportKinds[i].kind );
++        reportActions.append( action );
++    }
++
++    menu.addSeparator();
++    QAction *reloadAction = menu.addAction( tr( "Segmente neu laden" ) );
++
++    QAction *chosen = menu.exec( event->globalPos() );
++    if ( chosen == skipAction )
++        jumpskipSkip( index );
++    else if ( chosen == autoAction )
++        jumpskipAutoSkip = autoAction->isChecked();
++    else if ( chosen == reloadAction && !jumpskipUri.isEmpty() )
++        jumpskipLoader->request( jumpskipUri, inputLength / 1000.0 );
++    else if ( chosen && reportActions.contains( chosen ) ) {
++        double start = time / 1000.0;
++        double total = inputLength > 0 ? inputLength / 1000.0 : start + 3600.0;
++        bool ok = false;
++        double end = QInputDialog::getDouble( this, tr( "Segment melden" ),
++            tr( "Ende in Sekunden:" ), qMin( start + 30.0, total ),
++            start + 1.0, total, 1, &ok );
++        if ( !ok )
++            return;
++        QString message;
++        QApplication::setOverrideCursor( Qt::WaitCursor );
++        bool accepted = jumpskipLoader->submit( jumpskipUri,
++            (js_segment_kind)chosen->data().toInt(), start, end, &message );
++        QApplication::restoreOverrideCursor();
++        if ( accepted )
++            QMessageBox::information( this, tr( "JumpSkip" ),
++                tr( "Meldung gesendet: %1" ).arg( message ) );
++        else
++            QMessageBox::warning( this, tr( "JumpSkip" ),
++                tr( "Meldung fehlgeschlagen: %1" ).arg( message ) );
++    }
+ }
+ 
+ void SeekSlider::processReleasedButton()
+@@ -467,9 +664,16 @@
+             option.points << point.time;
+         QPainter painter( this );
+         style()->drawComplexControl( QStyle::CC_Slider, &option, &painter, this );
++        jumpskipPaint( painter );
+     }
+     else
++    {
+         QSlider::paintEvent( ev );
++        if ( !jumpskipSegments.isEmpty() ) {
++            QPainter painter( this );
++            jumpskipPaint( painter );
++        }
++    }
+ }
+ 
+ void SeekSlider::hideEvent( QHideEvent * )
+--- a/modules/gui/qt/util/input_slider.hpp
++++ b/modules/gui/qt/util/input_slider.hpp
+@@ -31,6 +31,7 @@
+ #endif
+ 
+ #include "styles/seekstyle.hpp"
++#include "util/jumpskip.hpp"
+ 
+ #include <QSlider>
+ #include <QPainter>
+@@ -42,6 +43,7 @@
+ class QWheelEvent;
+ class QHideEvent;
+ class QTimer;
++class QContextMenuEvent;
+ class SeekPoints;
+ class QPropertyAnimation;
+ class QCommonStyle;
+@@ -59,6 +61,7 @@
+                 bool _classic = false );
+     virtual ~SeekSlider();
+     void setChapters( SeekPoints * );
++    void setJumpskipSegments( const JumpskipSegments &segments );
+ 
+ protected:
+     void mouseMoveEvent( QMouseEvent *event ) Q_DECL_OVERRIDE;
+@@ -68,6 +71,7 @@
+     void enterEvent( QEvent * ) Q_DECL_OVERRIDE;
+     void leaveEvent( QEvent * ) Q_DECL_OVERRIDE;
+     void hideEvent( QHideEvent * ) Q_DECL_OVERRIDE;
++    void contextMenuEvent( QContextMenuEvent *event ) Q_DECL_OVERRIDE;
+     void paintEvent(QPaintEvent *ev) Q_DECL_OVERRIDE;
+ 
+     bool eventFilter( QObject *obj, QEvent *event ) Q_DECL_OVERRIDE;
+@@ -117,6 +121,17 @@
+     QTimer *hideHandleTimer;
+     QTimer *startAnimLoadingTimer;
+ 
++    /* JumpSkip segment overlay */
++    JumpskipLoader *jumpskipLoader;
++    JumpskipSegments jumpskipSegments;
++    QString jumpskipUri;
++    bool jumpskipAutoSkip;
++    int jumpskipLastSkipped;
++
++    int jumpskipSegmentAt( double seconds ) const;
++    void jumpskipPaint( QPainter &painter );
++    void jumpskipSkip( int index );
++
+ public slots:
+     void setPosition( float, int64_t, int );
+     void setSeekable( bool b ) { b_seekable = b ; }
+@@ -128,6 +143,7 @@
+     void updatePos();
+     void inputUpdated( bool );
+     void startAnimLoading();
++    void jumpskipReady( const QString &uri, const JumpskipSegments &segments );
+ 
+ signals:
+     void sliderDragged( float );
+--- /dev/null
++++ b/modules/gui/qt/util/jumpskip.cpp
+@@ -0,0 +1,486 @@
++/*****************************************************************************
++ * jumpskip.cpp : JumpSkip segment data for the Qt seek bar
++ *****************************************************************************
++ * Copyright (C) 2026 the vlc-jumpskip-qt authors
++ *
++ * This program is free software; you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License as published by the Free
++ * Software Foundation; either version 2 of the License, or (at your option)
++ * any later version.
++ *****************************************************************************/
++
++#ifdef HAVE_CONFIG_H
++# include "config.h"
++#endif
++
++#include "jumpskip.hpp"
++
++#include <QByteArray>
++#include <QMutexLocker>
++#include <QStringList>
++
++#include <algorithm>
++#include <limits>
++#include <stdlib.h>
++#include <string.h>
++#include <vector>
++
++/* The vendored C library ships plain C headers without extern "C" guards. */
++extern "C" {
++#include <jumpskip/cache.h>
++#include <jumpskip/config.h>
++#include <jumpskip/media.h>
++#include <jumpskip/providers.h>
++#include <jumpskip/resolve.h>
++#include <jumpskip/segment.h>
++#include <jumpskip/util.h>
++}
++
++#define JUMPSKIP_MAX_SEGMENTS 128
++
++/*
++ * The C library keeps process wide state (libcurl, cached provider lookups),
++ * so every call into it is serialized. submit() reaches this from the GUI
++ * thread while a JumpskipWorker may be querying providers concurrently.
++ */
++static QMutex &jumpskipApiMutex()
++{
++    static QMutex mutex;
++    return mutex;
++}
++
++static bool jumpskipSegmentLessThan( const JumpskipSegment &left,
++                                     const JumpskipSegment &right )
++{
++    return left.start < right.start;
++}
++
++/* Deep copy so that js_entry_free() and js_media_free() cannot double free. */
++static void jumpskipMediaCopy( const js_media *source, js_media *target )
++{
++    js_media_init( target );
++    target->title = js_strdup( source->title );
++    target->year = source->year;
++    target->season = source->season;
++    target->episode = source->episode;
++    target->imdb = js_strdup( source->imdb );
++    target->tmdb = source->tmdb;
++    target->tvdb = source->tvdb;
++    target->mal = source->mal;
++    target->is_tv = source->is_tv;
++    target->duration = source->duration;
++}
++
++static const char *jumpskipProviderKey( const js_provider_config *config,
++                                        const char *provider )
++{
++    if ( strcmp( provider, "introdb" ) == 0 )
++        return config->introdb_key;
++    if ( strcmp( provider, "theintrodb" ) == 0 )
++        return config->theintrodb_key;
++    if ( strcmp( provider, "skipdb" ) == 0 )
++        return config->skipdb_key;
++    return NULL;
++}
++
++static char *jumpskipCacheDir( const js_config *config )
++{
++    char *dir = NULL;
++
++    if ( config->cache_dir != NULL && config->cache_dir[0] != '\0' )
++    {
++        if ( config->cache_dir[0] == '~' )
++            dir = js_expand_home( config->cache_dir );
++        else
++            dir = js_strdup( config->cache_dir );
++    }
++
++    if ( dir == NULL )
++        dir = js_default_cache_dir();
++    return dir;
++}
++
++/*****************************************************************************
++ * JumpskipWorker
++ *****************************************************************************/
++JumpskipWorker::JumpskipWorker( QObject *parent, quintptr token,
++                                const QString &uri, double durationSeconds )
++    : QThread( parent ), m_token( token ), m_uri( uri ),
++      m_duration( durationSeconds )
++{
++    m_cancelled.storeRelease( 0 );
++}
++
++void JumpskipWorker::cancel()
++{
++    m_cancelled.storeRelease( 1 );
++}
++
++bool JumpskipWorker::isCancelled() const
++{
++    return m_cancelled.loadAcquire() != 0;
++}
++
++void JumpskipWorker::run()
++{
++    JumpskipSegments segments;
++
++    if ( !isCancelled() )
++        segments = load();
++
++    /* A superseded worker still reports; the loader drops the result. */
++    emit result( m_token, m_uri, segments );
++}
++
++JumpskipSegments JumpskipWorker::load()
++{
++    JumpskipSegments output;
++
++    QMutexLocker locker( &jumpskipApiMutex() );
++
++    js_config config;
++    js_config_init( &config );
++    char *configPath = js_config_default_path();
++    if ( configPath != NULL )
++    {
++        js_config_load( &config, configPath );
++        free( configPath );
++    }
++
++    js_media media;
++    js_media_init( &media );
++    const QByteArray path = m_uri.toUtf8();
++    if ( js_identify_path( path.constData(), NULL, &media ) != 0 )
++    {
++        js_media_free( &media );
++        js_config_free( &config );
++        return output;
++    }
++    if ( m_duration > 0.0 )
++        media.duration = m_duration;
++
++    char *cacheDir = jumpskipCacheDir( &config );
++    js_cache *cache = cacheDir != NULL ? js_cache_open( cacheDir ) : NULL;
++
++    js_entry cached;
++    js_entry_init( &cached );
++    bool fromCache = false;
++
++    if ( cache != NULL )
++    {
++        const int hit = js_cache_lookup( cache, &media, js_now_sec(), &cached );
++        if ( hit == 1 || hit == 2 )   /* fresh or stale: both are usable */
++            fromCache = true;
++    }
++
++    js_entry fresh;
++    js_entry_init( &fresh );
++
++    const js_segment *segments = NULL;
++    size_t segmentCount = 0;
++
++    if ( fromCache )
++    {
++        /* A cache entry is normally stored sorted; a foreign writer may not. */
++        if ( cached.segment_count > 1 )
++            js_segments_sort( cached.segments, cached.segment_count );
++        segments = cached.segments;
++        segmentCount = cached.segment_count;
++    }
++    else if ( !isCancelled() )
++    {
++        js_resolve_config resolver;
++        js_resolve_config_init( &resolver );
++        resolver.tmdb_key = config.providers.tmdb_key;
++        resolver.timeout_sec = config.providers.timeout_sec;
++        js_resolve_media( &media, &resolver );   /* best effort */
++
++        std::vector<js_segment> collected;
++
++        js_provider_list providers;
++        providers.names = NULL;
++        providers.count = 0;
++        if ( js_provider_list_for_media( &config.providers, &media,
++                                         &providers ) == 0 )
++        {
++            for ( size_t i = 0; i < providers.count; ++i )
++            {
++                if ( isCancelled() )
++                    break;
++
++                js_provider_result result;
++                memset( &result, 0, sizeof( result ) );
++                if ( js_providers_query( &media, providers.names[i],
++                                         &config.providers, &result ) == 0 )
++                {
++                    for ( size_t j = 0; j < result.segment_count; ++j )
++                        collected.push_back( result.segments[j] );
++                }
++                free( result.segments );
++            }
++            js_provider_list_free( &providers );
++        }
++
++        fresh.key = js_media_key( &media );
++        jumpskipMediaCopy( &media, &fresh.media );
++        fresh.fetched_at = js_now_sec();
++
++        const int ttlDays = collected.empty() ? config.empty_ttl_days
++                                              : config.ttl_days;
++        fresh.expires_at = ttlDays > 0
++            ? fresh.fetched_at + (int64_t)ttlDays * (int64_t)86400
++            : std::numeric_limits<int64_t>::max();
++
++        if ( !collected.empty() )
++        {
++            js_segment *copy = (js_segment *)malloc(
++                collected.size() * sizeof( js_segment ) );
++            if ( copy != NULL )
++            {
++                memcpy( copy, &collected[0],
++                        collected.size() * sizeof( js_segment ) );
++                fresh.segments = copy;
++                fresh.segment_count = collected.size();
++            }
++        }
++
++        if ( fresh.segment_count > 1 )
++            js_segments_sort( fresh.segments, fresh.segment_count );
++
++        if ( cache != NULL && fresh.key != NULL )
++            js_cache_store( cache, &fresh );
++
++        segments = fresh.segments;
++        segmentCount = fresh.segment_count;
++    }
++
++    for ( size_t i = 0; i < segmentCount; ++i )
++    {
++        if ( output.size() >= JUMPSKIP_MAX_SEGMENTS )
++            break;
++
++        const js_segment &source = segments[i];
++        if ( !( source.end > source.start ) )
++            continue;
++
++        JumpskipSegment segment;
++        segment.kind = QString::fromLatin1( js_segment_kind_name( source.kind ) );
++        segment.start = source.start;
++        segment.end = source.end;
++        output.append( segment );
++    }
++
++    std::stable_sort( output.begin(), output.end(),
++                      jumpskipSegmentLessThan );
++
++    js_entry_free( &fresh );
++    js_entry_free( &cached );
++    js_cache_close( cache );
++    free( cacheDir );
++    js_media_free( &media );
++    js_config_free( &config );
++
++    return output;
++}
++
++/*****************************************************************************
++ * JumpskipLoader
++ *****************************************************************************/
++JumpskipLoader::JumpskipLoader( QObject *parent )
++    : QObject( parent ), m_worker( NULL ), m_currentToken( 0 ),
++      m_nextToken( 1 )
++{
++    qRegisterMetaType<JumpskipSegments>( "JumpskipSegments" );
++}
++
++JumpskipLoader::~JumpskipLoader()
++{
++    JumpskipWorker *worker = NULL;
++    {
++        QMutexLocker locker( &m_workerMutex );
++        worker = m_worker;
++        m_worker = NULL;
++    }
++
++    if ( worker == NULL )
++        return;
++
++    worker->disconnect( this );
++    worker->cancel();
++    /*
++     * Wait for a bounded time; a provider request may still be inside libcurl.
++     * If it outlives the window the thread finishes on its own and deletes
++     * itself (the finished() connection made in request()), so nothing is
++     * destroyed while still running.
++     */
++    worker->wait( 5000 );
++}
++
++void JumpskipLoader::request( const QString &uri, double durationSeconds )
++{
++    JumpskipWorker *previous = NULL;
++    JumpskipWorker *worker = NULL;
++    quintptr token = 0;
++
++    {
++        QMutexLocker locker( &m_workerMutex );
++        previous = m_worker;
++        m_worker = NULL;
++
++        token = m_nextToken++;
++        m_currentToken = token;
++        m_currentUri = uri;
++
++        if ( !uri.isEmpty() )
++            worker = new JumpskipWorker( NULL, token, uri, durationSeconds );
++        m_worker = worker;
++    }
++
++    if ( previous != NULL )
++    {
++        previous->disconnect( this );   /* its result is no longer wanted */
++        previous->cancel();
++    }
++
++    if ( worker == NULL )
++    {
++        emit segmentsReady( uri, JumpskipSegments() );
++        return;
++    }
++
++    connect( worker, &JumpskipWorker::result,
++             this, &JumpskipLoader::workerResult, Qt::QueuedConnection );
++    connect( worker, &QThread::finished,
++             worker, &QObject::deleteLater );
++    worker->start();
++}
++
++void JumpskipLoader::workerResult( quintptr token, const QString &uri,
++                                   const JumpskipSegments &segments )
++{
++    {
++        QMutexLocker locker( &m_workerMutex );
++        if ( token != m_currentToken || uri != m_currentUri )
++            return;   /* superseded by a newer request */
++        m_worker = NULL;
++    }
++
++    emit segmentsReady( uri, segments );
++}
++
++bool JumpskipLoader::submit( const QString &uri, js_segment_kind kind,
++                             double start, double end, QString *message )
++{
++    QStringList notes;
++    QString firstError;
++    int candidates = 0;
++    bool accepted = false;
++
++    if ( message != NULL )
++        message->clear();
++
++    if ( !( end > start ) || start < 0.0 )
++    {
++        if ( message != NULL )
++            *message = QStringLiteral( "invalid segment boundaries" );
++        return false;
++    }
++
++    QMutexLocker locker( &jumpskipApiMutex() );
++
++    js_config config;
++    js_config_init( &config );
++    char *configPath = js_config_default_path();
++    if ( configPath != NULL )
++    {
++        js_config_load( &config, configPath );
++        free( configPath );
++    }
++
++    js_media media;
++    js_media_init( &media );
++    const QByteArray path = uri.toUtf8();
++    if ( uri.isEmpty() || js_identify_path( path.constData(), NULL,
++                                            &media ) != 0 )
++    {
++        js_media_free( &media );
++        js_config_free( &config );
++        if ( message != NULL )
++            *message = QStringLiteral( "media could not be identified" );
++        return false;
++    }
++
++    if ( media.imdb == NULL || media.imdb[0] == '\0' )
++    {
++        js_resolve_config resolver;
++        js_resolve_config_init( &resolver );
++        resolver.tmdb_key = config.providers.tmdb_key;
++        resolver.timeout_sec = config.providers.timeout_sec;
++        js_resolve_media( &media, &resolver );
++    }
++
++    js_provider_list providers;
++    providers.names = NULL;
++    providers.count = 0;
++    if ( js_provider_list_for_media( &config.providers, &media,
++                                     &providers ) != 0 )
++    {
++        js_media_free( &media );
++        js_config_free( &config );
++        if ( message != NULL )
++            *message = QStringLiteral( "no provider is configured" );
++        return false;
++    }
++
++    for ( size_t i = 0; i < providers.count; ++i )
++    {
++        const char *name = providers.names[i];
++        if ( !js_provider_supports_submission( name, kind ) )
++            continue;
++
++        const QString provider = QString::fromLatin1( name );
++        if ( jumpskipProviderKey( &config.providers, name ) == NULL )
++        {
++            notes.append( provider + QStringLiteral( ": no api key configured" ) );
++            continue;
++        }
++
++        candidates++;
++
++        js_submit_result result;
++        memset( &result, 0, sizeof( result ) );
++        const int rc = js_providers_submit( &media, kind, start, end,
++                                            &config.providers, name, &result );
++        const QString text = result.message[0] != '\0'
++            ? QString::fromUtf8( result.message )
++            : ( rc == 0 ? QStringLiteral( "accepted" )
++                        : QStringLiteral( "failed" ) );
++
++        notes.append( provider + QStringLiteral( ": " ) + text );
++
++        if ( rc == 0 )
++            accepted = true;
++        else if ( firstError.isEmpty() )
++            firstError = provider + QStringLiteral( ": " ) + text;
++    }
++
++    js_provider_list_free( &providers );
++    js_media_free( &media );
++    js_config_free( &config );
++
++    if ( message != NULL )
++    {
++        if ( accepted )
++            *message = notes.join( QStringLiteral( "; " ) );
++        else if ( !firstError.isEmpty() )
++            *message = firstError;
++        else if ( candidates == 0 )
++            *message = notes.isEmpty()
++                ? QStringLiteral( "no provider supports this segment" )
++                : notes.join( QStringLiteral( "; " ) );
++        else
++            *message = notes.join( QStringLiteral( "; " ) );
++    }
++
++    return accepted;
++}
+--- /dev/null
++++ b/modules/gui/qt/util/jumpskip.hpp
+@@ -0,0 +1,119 @@
++/*****************************************************************************
++ * jumpskip.hpp : JumpSkip segment data for the Qt seek bar
++ *****************************************************************************
++ * Copyright (C) 2026 the vlc-jumpskip-qt authors
++ *
++ * This program is free software; you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License as published by the Free
++ * Software Foundation; either version 2 of the License, or (at your option)
++ * any later version.
++ *****************************************************************************/
++
++#ifndef VLC_QT_JUMPSKIP_HPP_
++#define VLC_QT_JUMPSKIP_HPP_
++
++#ifdef HAVE_CONFIG_H
++# include "config.h"
++#endif
++
++#include <QAtomicInt>
++#include <QMetaType>
++#include <QMutex>
++#include <QObject>
++#include <QString>
++#include <QThread>
++#include <QVector>
++
++/*
++ * The vendored C library ships plain C headers without extern "C" guards.
++ * The relative path keeps the generated moc file compilable on its own (moc
++ * re-includes this header without the module's -I flags).
++ */
++extern "C" {
++#include "../jumpskip/include/jumpskip/segment.h"
++}
++
++typedef QVector<class JumpskipSegment> JumpskipSegments;
++
++struct JumpskipSegment
++{
++    QString kind;
++    double  start;
++    double  end;
++
++    JumpskipSegment() : start( 0.0 ), end( 0.0 ) {}
++};
++
++Q_DECLARE_METATYPE(JumpskipSegments)
++
++/*
++ * Worker thread that talks to the vendored libjumpskip (cache, resolvers and
++ * providers) for one URI. Instances are owned by JumpskipLoader and delete
++ * themselves once the thread has finished; a superseded worker is flagged as
++ * cancelled and its result is dropped.
++ */
++class JumpskipWorker : public QThread
++{
++    Q_OBJECT
++public:
++    JumpskipWorker( QObject *parent, quintptr token, const QString &uri,
++                    double durationSeconds );
++
++    /* Thread safe: asks the worker to stop at the next safe point. */
++    void cancel();
++
++signals:
++    void result( quintptr token, const QString &uri,
++                 const JumpskipSegments &segments );
++
++protected:
++    void run();
++
++private:
++    bool isCancelled() const;
++    JumpskipSegments load();
++
++    quintptr    m_token;
++    QString     m_uri;
++    double      m_duration;
++    QAtomicInt  m_cancelled;
++};
++
++/*
++ * Loads segment timestamps for a media URI straight from the vendored C
++ * library, asynchronously, so the interface never blocks. At most one worker
++ * runs at a time; a new request supersedes the previous one.
++ */
++class JumpskipLoader : public QObject
++{
++    Q_OBJECT
++public:
++    explicit JumpskipLoader( QObject *parent = NULL );
++    ~JumpskipLoader();
++
++    /* Asynchronous lookup; the result arrives through segmentsReady(). */
++    void request( const QString &uri, double durationSeconds );
++
++    /*
++     * Synchronous user action: reports one segment to every provider that
++     * accepts this segment kind and has a credential configured. Returns true
++     * when at least one provider accepted the submission.
++     */
++    bool submit( const QString &uri, js_segment_kind kind,
++                 double start, double end, QString *message );
++
++signals:
++    void segmentsReady( const QString &uri, const JumpskipSegments &segments );
++
++private:
++    void workerResult( quintptr token, const QString &uri,
++                       const JumpskipSegments &segments );
++
++    QMutex          m_workerMutex;
++    JumpskipWorker *m_worker;
++    QString         m_currentUri;
++    quintptr        m_currentToken;
++    quintptr        m_nextToken;
++};
++
++#endif

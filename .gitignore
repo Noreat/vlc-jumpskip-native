@@ -1,0 +1,5 @@
+*.o
+*.deb
+*.dsc
+*.tar.*
+build/

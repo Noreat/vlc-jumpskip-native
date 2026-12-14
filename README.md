@@ -103,6 +103,34 @@ stored with the usual TTL, so playback stays offline-capable afterwards.
   variant that called `jumpskipctl` as a subprocess. This repository replaces
   it with the in-process implementation.
 
+## Marking segments while watching
+
+Open the seek bar context menu and pick a type (Intro, Recap, Outro, Preview,
+Post-Credits). The menu adapts:
+
+- "Intro-Start setzen" -> after setting: "Intro-Ende setzen" -> then
+  "Zeitpunkte bearbeiten…"
+
+Shortcuts (application-wide while VLC is focused):
+
+| Key | Action |
+|---|---|
+| `F7` | set start at the current playback position |
+| `F8` | set end at the current playback position |
+| `F9` | open the precise seconds dialog |
+| `Ctrl+Shift+Left/Right` | move start by -/+ 1 s |
+| `Ctrl+Alt+Left/Right` | move end by -/+ 1 s |
+
+The draft is drawn on the timeline as a fully transparent range with a dashed
+outline and one white handle per end; both handles can be dragged with the
+mouse. Automatic end rules when setting the start:
+
+- **Outro**: end = file end if it is at most 100 s away, otherwise start + 90 s
+- **Intro**: end = start + 90 s
+- **Recap / Preview / Post-Credits**: wait for a manual end
+
+"Segment melden" sends the draft to the configured providers.
+
 ## Settings
 
 Open the settings dialog with a right click on the seek bar and

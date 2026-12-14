@@ -14,12 +14,13 @@
  libqt_plugin_la_LDFLAGS = $(AM_LDFLAGS) -rpath '$(guidir)'
  if HAVE_DARWIN
  libqt_plugin_la_LDFLAGS += -Wl,-framework,Cocoa
-@@ -124,6 +127,25 @@
+@@ -124,6 +127,26 @@
  	gui/qt/components/sout/profiles.hpp \
  	gui/qt/util/animators.cpp gui/qt/util/animators.hpp \
  	gui/qt/util/input_slider.cpp gui/qt/util/input_slider.hpp \
 +	gui/qt/util/jumpskip.cpp gui/qt/util/jumpskip.hpp \
 +	gui/qt/util/jumpskip_settings.cpp gui/qt/util/jumpskip_settings.hpp \
++	gui/qt/util/jumpskipeditor.cpp gui/qt/util/jumpskipeditor.hpp \
 +	gui/qt/jumpskip/src/util.c \
 +	gui/qt/jumpskip/src/http.c \
 +	gui/qt/jumpskip/src/config.c \
@@ -40,11 +41,12 @@
  	gui/qt/util/timetooltip.cpp gui/qt/util/timetooltip.hpp \
  	gui/qt/util/customwidgets.cpp gui/qt/util/customwidgets.hpp \
  	gui/qt/util/searchlineedit.cpp gui/qt/util/searchlineedit.hpp \
-@@ -219,6 +241,7 @@
+@@ -219,6 +242,8 @@
  	gui/qt/components/sout/sout_widgets.moc.cpp \
  	gui/qt/util/animators.moc.cpp \
  	gui/qt/util/input_slider.moc.cpp \
 +	gui/qt/util/jumpskip.moc.cpp \
++	gui/qt/util/jumpskipeditor.moc.cpp \
  	gui/qt/util/timetooltip.moc.cpp \
  	gui/qt/util/customwidgets.moc.cpp \
  	gui/qt/util/searchlineedit.moc.cpp \
@@ -63,35 +65,72 @@
  #include "imagehelper.hpp"
  
  #include <QPaintEvent>
-@@ -52,6 +55,12 @@
+@@ -52,6 +55,15 @@
  #include <QDebug>
  #include <QScreen>
  #include <QSequentialAnimationGroup>
 +#include <cstdlib>
 +#include <QMenu>
 +#include <QAction>
++#include <QActionGroup>
++#include <QKeySequence>
++#include <QShortcut>
 +#include <QContextMenuEvent>
 +#include <QInputDialog>
 +#include <QMessageBox>
  
  namespace {
      int const MIN_SLIDER_VALUE = 0;
-@@ -64,7 +73,8 @@
+@@ -64,7 +76,9 @@
  }
  
  SeekSlider::SeekSlider( intf_thread_t *p_intf, Qt::Orientation q, QWidget *_parent, bool _static )
 -          : QSlider( q, _parent ), p_intf( p_intf ), b_classic( _static ), animLoading( NULL )
 +          : QSlider( q, _parent ), p_intf( p_intf ), b_classic( _static ), animLoading( NULL ),
-+   jumpskipLoader( NULL ), jumpskipAutoSkip( false ), jumpskipLastSkipped( -1 )
++   jumpskipLoader( NULL ), jumpskipAutoSkip( false ), jumpskipLastSkipped( -1 ),
++   jumpskipEditor( NULL ), jumpskipDragHandle( -1 )
  {
      isSliding = false;
      isJumping = false;
-@@ -169,6 +179,13 @@
+@@ -169,6 +183,46 @@
      CONNECT( hideHandleTimer, timeout(), this, hideHandle() );
      CONNECT( startAnimLoadingTimer, timeout(), this, startAnimLoading() );
      mTimeTooltip->installEventFilter( this );
 +
 +    jumpskipApplySettings();
++    jumpskipEditor = new JumpskipEditor( this );
++    connect( jumpskipEditor, &JumpskipEditor::changed, this, [this]() { update(); } );
++
++    QShortcut *startShortcut = new QShortcut( QKeySequence( QStringLiteral( "F7" ) ), this );
++    startShortcut->setContext( Qt::ApplicationShortcut );
++    connect( startShortcut, &QShortcut::activated, this, [this]() { jumpskipSetStart(); } );
++
++    QShortcut *endShortcut = new QShortcut( QKeySequence( QStringLiteral( "F8" ) ), this );
++    endShortcut->setContext( Qt::ApplicationShortcut );
++    connect( endShortcut, &QShortcut::activated, this, [this]() { jumpskipSetEnd(); } );
++
++    QShortcut *dialogShortcut = new QShortcut( QKeySequence( QStringLiteral( "F9" ) ), this );
++    dialogShortcut->setContext( Qt::ApplicationShortcut );
++    connect( dialogShortcut, &QShortcut::activated, this, [this]() {
++        jumpskipEditor->openPreciseDialog( this, inputLength );
++    } );
++
++    QShortcut *moveStartBack = new QShortcut( QKeySequence( QStringLiteral( "Ctrl+Shift+Left" ) ), this );
++    moveStartBack->setContext( Qt::ApplicationShortcut );
++    connect( moveStartBack, &QShortcut::activated, this, [this]() { jumpskipMoveStart( -1.0 ); } );
++
++    QShortcut *moveStartFwd = new QShortcut( QKeySequence( QStringLiteral( "Ctrl+Shift+Right" ) ), this );
++    moveStartFwd->setContext( Qt::ApplicationShortcut );
++    connect( moveStartFwd, &QShortcut::activated, this, [this]() { jumpskipMoveStart( 1.0 ); } );
++
++    QShortcut *moveEndBack = new QShortcut( QKeySequence( QStringLiteral( "Ctrl+Alt+Left" ) ), this );
++    moveEndBack->setContext( Qt::ApplicationShortcut );
++    connect( moveEndBack, &QShortcut::activated, this, [this]() { jumpskipMoveEnd( -1.0 ); } );
++
++    QShortcut *moveEndFwd = new QShortcut( QKeySequence( QStringLiteral( "Ctrl+Alt+Right" ) ), this );
++    moveEndFwd->setContext( Qt::ApplicationShortcut );
++    connect( moveEndFwd, &QShortcut::activated, this, [this]() { jumpskipMoveEnd( 1.0 ); } );
++
 +    jumpskipLoader = new JumpskipLoader( this );
 +    connect( jumpskipLoader,
 +             SIGNAL( segmentsReady( const QString &, const JumpskipSegments & ) ),
@@ -100,7 +139,7 @@
  }
  
  SeekSlider::~SeekSlider()
-@@ -224,6 +241,21 @@
+@@ -224,6 +278,21 @@
      }
  
      inputLength = length;
@@ -122,7 +161,7 @@
  }
  
  void SeekSlider::startSeekTimer()
-@@ -258,10 +290,204 @@
+@@ -258,10 +327,309 @@
          animLoading->stop();
          startAnimLoadingTimer->stop();
          mLoading = 0.0;
@@ -252,17 +291,43 @@
 +
 +void SeekSlider::contextMenuEvent( QContextMenuEvent *event )
 +{
-+    if ( jumpskipSegments.isEmpty() ) {
-+        QSlider::contextMenuEvent( event );
-+        return;
-+    }
-+
 +    input_thread_t *p_input = THEMIM->getInput();
 +    int64_t time = p_input ? var_GetInteger( p_input, "time" ) : 0;
 +    int index = jumpskipSegmentAt( time / 1000000.0 );
++    const JumpskipDraft &draft = jumpskipEditor->draft();
++    const QString kindLabel = QString::fromUtf8( JumpskipEditor::kindLabel( draft.kind ) );
 +
 +    QMenu menu( this );
 +    QAction *settingsAction = menu.addAction( tr( "JumpSkip-Einstellungen…" ) );
++    menu.addSeparator();
++
++    QMenu *typeMenu = menu.addMenu( tr( "Typ: %1" ).arg( kindLabel ) );
++    QActionGroup *typeGroup = new QActionGroup( &menu );
++    typeGroup->setExclusive( true );
++    for ( int kind = JumpskipIntro; kind <= JumpskipPostCredits; ++kind ) {
++        QAction *action = typeMenu->addAction(
++            QString::fromUtf8( JumpskipEditor::kindLabel( kind ) ) );
++        action->setCheckable( true );
++        action->setChecked( kind == draft.kind );
++        action->setData( kind );
++        typeGroup->addAction( action );
++    }
++
++    QAction *pointAction;
++    if ( !draft.hasStart )
++        pointAction = menu.addAction( tr( "%1-Start setzen" ).arg( kindLabel ) );
++    else if ( !draft.hasEnd )
++        pointAction = menu.addAction( tr( "%1-Ende setzen" ).arg( kindLabel ) );
++    else
++        pointAction = menu.addAction( tr( "Zeitpunkte bearbeiten…" ) );
++
++    QAction *preciseAction = menu.addAction( tr( "Zeitpunkte exakt eingeben… (F9)" ) );
++    QAction *submitAction = menu.addAction( tr( "Segment melden" ) );
++    submitAction->setEnabled( draft.hasStart && draft.hasEnd && !jumpskipUri.isEmpty() );
++
++    QAction *hint = menu.addAction( tr( "F7 = Start, F8 = Ende" ) );
++    hint->setEnabled( false );
++
 +    menu.addSeparator();
 +    QAction *skipAction = menu.addAction( index >= 0
 +        ? tr( "Aktuelles Segment überspringen" )
@@ -271,93 +336,230 @@
 +    QAction *autoAction = menu.addAction( tr( "Automatisch überspringen" ) );
 +    autoAction->setCheckable( true );
 +    autoAction->setChecked( jumpskipAutoSkip );
-+    QMenu *reportMenu = menu.addMenu( tr( "Segment melden" ) );
-+    struct ReportKind { const char *label; int kind; };
-+    static const ReportKind reportKinds[] = {
-+        { "Intro", JS_SEG_INTRO },
-+        { "Recap", JS_SEG_RECAP },
-+        { "Outro", JS_SEG_OUTRO },
-+        { "Preview", JS_SEG_PREVIEW },
-+        { "Post-Credits", JS_SEG_POST_CREDITS },
-+    };
-+    QList<QAction *> reportActions;
-+    for ( size_t i = 0; i < sizeof( reportKinds ) / sizeof( reportKinds[0] ); ++i ) {
-+        QAction *action = reportMenu->addAction( tr( reportKinds[i].label ) );
-+        action->setData( reportKinds[i].kind );
-+        reportActions.append( action );
-+    }
-+
-+    menu.addSeparator();
 +    QAction *reloadAction = menu.addAction( tr( "Segmente neu laden" ) );
 +
 +    QAction *chosen = menu.exec( event->globalPos() );
++    if ( !chosen )
++        return;
++
 +    if ( chosen == settingsAction ) {
 +        if ( jumpskipShowSettings( this ) ) {
 +            jumpskipApplySettings();
 +            if ( !jumpskipUri.isEmpty() )
 +                jumpskipLoader->request( jumpskipUri, inputLength );
 +        }
-+    }
-+    else if ( chosen == skipAction )
-+        jumpskipSkip( index );
-+    else if ( chosen == autoAction )
-+        jumpskipAutoSkip = autoAction->isChecked();
-+    else if ( chosen == reloadAction && !jumpskipUri.isEmpty() )
-+        jumpskipLoader->request( jumpskipUri, inputLength );
-+    else if ( chosen && reportActions.contains( chosen ) ) {
-+        double start = time / 1000000.0;
-+        double total = inputLength > 0 ? inputLength : start + 3600.0;
-+        bool ok = false;
-+        double end = QInputDialog::getDouble( this, tr( "Segment melden" ),
-+            tr( "Ende in Sekunden:" ), qMin( start + 30.0, total ),
-+            start + 1.0, total, 1, &ok );
-+        if ( !ok )
-+            return;
-+        QString message;
-+        QApplication::setOverrideCursor( Qt::WaitCursor );
-+        bool accepted = jumpskipLoader->submit( jumpskipUri,
-+            (js_segment_kind)chosen->data().toInt(), start, end, &message );
-+        QApplication::restoreOverrideCursor();
-+        if ( accepted )
-+            QMessageBox::information( this, tr( "JumpSkip" ),
-+                tr( "Meldung gesendet: %1" ).arg( message ) );
++    } else if ( chosen == pointAction ) {
++        if ( !draft.hasStart )
++            jumpskipSetStart();
++        else if ( !draft.hasEnd )
++            jumpskipSetEnd();
 +        else
-+            QMessageBox::warning( this, tr( "JumpSkip" ),
-+                tr( "Meldung fehlgeschlagen: %1" ).arg( message ) );
++            jumpskipEditor->openPreciseDialog( this, inputLength );
++    } else if ( chosen == preciseAction ) {
++        jumpskipEditor->openPreciseDialog( this, inputLength );
++    } else if ( chosen == submitAction ) {
++        jumpskipSubmit();
++    } else if ( chosen == skipAction ) {
++        jumpskipSkip( index );
++    } else if ( chosen == autoAction ) {
++        jumpskipAutoSkip = autoAction->isChecked();
++    } else if ( chosen == reloadAction && !jumpskipUri.isEmpty() ) {
++        jumpskipLoader->request( jumpskipUri, inputLength );
++    } else if ( typeGroup->actions().contains( chosen ) ) {
++        jumpskipEditor->setKind( chosen->data().toInt() );
++        update();
 +    }
++}
++
++double SeekSlider::jumpskipPositionSeconds() const
++{
++    input_thread_t *p_input = THEMIM->getInput();
++    if ( !p_input )
++        return 0.0;
++    return var_GetInteger( p_input, "time" ) / 1000000.0;
++}
++
++QRect SeekSlider::jumpskipGrooveRect() const
++{
++    QStyleOptionSlider option;
++    option.initFrom( this );
++    option.orientation = orientation();
++    option.minimum = minimum();
++    option.maximum = maximum();
++    return style()->subControlRect( QStyle::CC_Slider, &option,
++                                    QStyle::SC_SliderGroove, this );
++}
++
++void SeekSlider::jumpskipSetStart()
++{
++    jumpskipEditor->setStart( jumpskipPositionSeconds(), inputLength );
++}
++
++void SeekSlider::jumpskipSetEnd()
++{
++    jumpskipEditor->setEnd( jumpskipPositionSeconds(), inputLength );
++}
++
++void SeekSlider::jumpskipMoveStart( double delta )
++{
++    const JumpskipDraft &draft = jumpskipEditor->draft();
++    if ( draft.hasStart )
++        jumpskipEditor->moveStart( draft.start + delta, inputLength );
++}
++
++void SeekSlider::jumpskipMoveEnd( double delta )
++{
++    const JumpskipDraft &draft = jumpskipEditor->draft();
++    if ( draft.hasEnd )
++        jumpskipEditor->moveEnd( draft.end + delta, inputLength );
++}
++
++void SeekSlider::jumpskipSubmit()
++{
++    const JumpskipDraft &draft = jumpskipEditor->draft();
++    if ( !draft.hasStart || !draft.hasEnd || jumpskipUri.isEmpty() )
++        return;
++    QString message;
++    QApplication::setOverrideCursor( Qt::WaitCursor );
++    bool accepted = jumpskipLoader->submit( jumpskipUri, (js_segment_kind)draft.kind,
++                                            draft.start, draft.end, &message );
++    QApplication::restoreOverrideCursor();
++    if ( accepted ) {
++        jumpskipEditor->clear();
++        QMessageBox::information( this, tr( "JumpSkip" ),
++            tr( "Meldung gesendet: %1" ).arg( message ) );
++    } else {
++        QMessageBox::warning( this, tr( "JumpSkip" ),
++            tr( "Meldung fehlgeschlagen: %1" ).arg( message ) );
++    }
++}
++
++void SeekSlider::jumpskipPaintDraft( QPainter &painter )
++{
++    const JumpskipDraft &draft = jumpskipEditor->draft();
++    if ( ( !draft.hasStart && !draft.hasEnd ) || inputLength <= 0 )
++        return;
++
++    QRect groove = jumpskipGrooveRect();
++    if ( !groove.isValid() )
++        return;
++
++    const double total = inputLength;
++    const int xStart = groove.left() + int( draft.start / total * groove.width() );
++    const int xEnd = groove.left() + int( ( draft.hasEnd ? draft.end : draft.start ) /
++                                           total * groove.width() );
++
++    painter.save();
++    painter.setClipRect( groove.adjusted( -4, -4, 4, 4 ) );
++    if ( draft.hasStart && draft.hasEnd ) {
++        QPen pen( QColor( 255, 255, 255, 190 ) );
++        pen.setStyle( Qt::DashLine );
++        painter.setPen( pen );
++        painter.setBrush( Qt::NoBrush );
++        painter.drawRect( QRect( xStart, groove.top(), qMax( 1, xEnd - xStart ),
++                                 groove.height() ) );
++    }
++    painter.setPen( Qt::NoPen );
++    painter.setBrush( QColor( 255, 255, 255, 235 ) );
++    const int handleWidth = 7;
++    if ( draft.hasStart )
++        painter.drawRoundedRect( QRect( xStart - handleWidth / 2, groove.top() - 2,
++                                        handleWidth, groove.height() + 4 ), 2, 2 );
++    if ( draft.hasEnd )
++        painter.drawRoundedRect( QRect( xEnd - handleWidth / 2, groove.top() - 2,
++                                        handleWidth, groove.height() + 4 ), 2, 2 );
++    painter.restore();
  }
  
  void SeekSlider::processReleasedButton()
-@@ -467,9 +693,16 @@
+@@ -281,6 +649,11 @@
+ 
+ void SeekSlider::mouseReleaseEvent( QMouseEvent *event )
+ {
++    if ( jumpskipDragHandle >= 0 ) {
++        jumpskipDragHandle = -1;
++        event->accept();
++        return;
++    }
+     if ( event->button() != Qt::LeftButton && event->button() != Qt::MidButton )
+     {
+         QSlider::mouseReleaseEvent( event );
+@@ -292,6 +665,25 @@
+ 
+ void SeekSlider::mousePressEvent( QMouseEvent* event )
+ {
++    if ( event->button() == Qt::LeftButton && inputLength > 0 ) {
++        const JumpskipDraft &draft = jumpskipEditor->draft();
++        QRect groove = jumpskipGrooveRect();
++        if ( groove.isValid() && ( draft.hasStart || draft.hasEnd ) ) {
++            const int xStart = groove.left() + int( draft.start / inputLength * groove.width() );
++            const int xEnd = groove.left() + int( ( draft.hasEnd ? draft.end : draft.start ) /
++                                                 inputLength * groove.width() );
++            if ( draft.hasEnd && qAbs( event->x() - xEnd ) <= 8 ) {
++                jumpskipDragHandle = 1;
++                event->accept();
++                return;
++            }
++            if ( draft.hasStart && qAbs( event->x() - xStart ) <= 8 ) {
++                jumpskipDragHandle = 0;
++                event->accept();
++                return;
++            }
++        }
++    }
+     /* Right-click */
+     if ( !isEnabled() ||
+          ( event->button() != Qt::LeftButton && event->button() != Qt::MidButton )
+@@ -348,6 +740,18 @@
+ 
+ void SeekSlider::mouseMoveEvent( QMouseEvent *event )
+ {
++    if ( jumpskipDragHandle >= 0 && inputLength > 0 ) {
++        QRect groove = jumpskipGrooveRect();
++        if ( groove.isValid() && groove.width() > 0 ) {
++            double seconds = ( event->x() - groove.left() ) / double( groove.width() ) * inputLength;
++            if ( jumpskipDragHandle == 0 )
++                jumpskipEditor->moveStart( seconds, inputLength );
++            else
++                jumpskipEditor->moveEnd( seconds, inputLength );
++            event->accept();
++            return;
++        }
++    }
+     if ( ! ( event->buttons() & ( Qt::LeftButton | Qt::MidButton ) ) )
+     {
+         /* Handle button release when mouserelease has been hijacked by popup */
+@@ -467,9 +871,16 @@
              option.points << point.time;
          QPainter painter( this );
          style()->drawComplexControl( QStyle::CC_Slider, &option, &painter, this );
 +        jumpskipPaint( painter );
++        jumpskipPaintDraft( painter );
      }
      else
 +    {
          QSlider::paintEvent( ev );
-+        if ( !jumpskipSegments.isEmpty() ) {
-+            QPainter painter( this );
-+            jumpskipPaint( painter );
-+        }
++        QPainter painter( this );
++        jumpskipPaint( painter );
++        jumpskipPaintDraft( painter );
 +    }
  }
  
  void SeekSlider::hideEvent( QHideEvent * )
 --- a/modules/gui/qt/util/input_slider.hpp
 +++ b/modules/gui/qt/util/input_slider.hpp
-@@ -31,7 +31,9 @@
+@@ -31,7 +31,10 @@
  #endif
  
  #include "styles/seekstyle.hpp"
 +#include "util/jumpskip.hpp"
++#include "util/jumpskipeditor.hpp"
  
 +#include <QSet>
  #include <QSlider>
  #include <QPainter>
  #include <QTime>
-@@ -42,6 +44,7 @@
+@@ -42,6 +45,7 @@
  class QWheelEvent;
  class QHideEvent;
  class QTimer;
@@ -365,7 +567,7 @@
  class SeekPoints;
  class QPropertyAnimation;
  class QCommonStyle;
-@@ -59,6 +62,7 @@
+@@ -59,6 +63,7 @@
                  bool _classic = false );
      virtual ~SeekSlider();
      void setChapters( SeekPoints * );
@@ -373,7 +575,7 @@
  
  protected:
      void mouseMoveEvent( QMouseEvent *event ) Q_DECL_OVERRIDE;
-@@ -68,6 +72,7 @@
+@@ -68,6 +73,7 @@
      void enterEvent( QEvent * ) Q_DECL_OVERRIDE;
      void leaveEvent( QEvent * ) Q_DECL_OVERRIDE;
      void hideEvent( QHideEvent * ) Q_DECL_OVERRIDE;
@@ -381,7 +583,7 @@
      void paintEvent(QPaintEvent *ev) Q_DECL_OVERRIDE;
  
      bool eventFilter( QObject *obj, QEvent *event ) Q_DECL_OVERRIDE;
-@@ -117,6 +122,20 @@
+@@ -117,6 +123,32 @@
      QTimer *hideHandleTimer;
      QTimer *startAnimLoadingTimer;
  
@@ -393,6 +595,18 @@
 +    QSet<QString> jumpskipEnabledKinds;
 +    int jumpskipLastSkipped;
 +
++    JumpskipEditor *jumpskipEditor;
++    int jumpskipDragHandle; /* -1 none, 0 start, 1 end */
++
++    double jumpskipPositionSeconds() const;
++    QRect jumpskipGrooveRect() const;
++    void jumpskipSetStart();
++    void jumpskipSetEnd();
++    void jumpskipMoveStart( double delta );
++    void jumpskipMoveEnd( double delta );
++    void jumpskipSubmit();
++    void jumpskipPaintDraft( QPainter &painter );
++
 +    void jumpskipApplySettings();
 +
 +    int jumpskipSegmentAt( double seconds ) const;
@@ -402,7 +616,7 @@
  public slots:
      void setPosition( float, int64_t, int );
      void setSeekable( bool b ) { b_seekable = b ; }
-@@ -128,6 +147,7 @@
+@@ -128,6 +160,7 @@
      void updatePos();
      void inputUpdated( bool );
      void startAnimLoading();
@@ -1402,5 +1616,247 @@
 + * Returns true when the file was saved.
 + */
 +bool jumpskipShowSettings( QWidget *parent );
++
++#endif
+--- /dev/null
++++ b/modules/gui/qt/util/jumpskipeditor.cpp
+@@ -0,0 +1,171 @@
++/*****************************************************************************
++ * jumpskipeditor.cpp : draft segment editor for the VLC 3 integration
++ *****************************************************************************
++ * Copyright (C) 2026 the vlc-jumpskip-native authors
++ *
++ * This program is free software; you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License as published by the Free
++ * Software Foundation; either version 2 of the License, or (at your option)
++ * any later version.
++ *****************************************************************************/
++
++#ifdef HAVE_CONFIG_H
++# include "config.h"
++#endif
++
++#include "jumpskipeditor.hpp"
++
++#include <QComboBox>
++#include <QDialog>
++#include <QDialogButtonBox>
++#include <QDoubleSpinBox>
++#include <QFormLayout>
++#include <QLabel>
++#include <QVBoxLayout>
++
++#include <algorithm>
++
++JumpskipEditor::JumpskipEditor( QObject *parent ) : QObject( parent )
++{
++}
++
++const char *JumpskipEditor::kindLabel( int kind )
++{
++    switch ( kind ) {
++    case JumpskipIntro:       return "Intro";
++    case JumpskipRecap:       return "Recap";
++    case JumpskipOutro:       return "Outro";
++    case JumpskipPreview:     return "Preview";
++    case JumpskipPostCredits: return "Post-Credits";
++    default:                  return "Intro";
++    }
++}
++
++void JumpskipEditor::setKind( int kind )
++{
++    if ( kind < JumpskipIntro || kind > JumpskipPostCredits || kind == m_draft.kind )
++        return;
++    m_draft.kind = kind;
++    emit changed();
++}
++
++void JumpskipEditor::setStart( double seconds, double length )
++{
++    if ( length <= 0.0 )
++        return;
++    m_draft.start = std::max( 0.0, std::min( seconds, length - 0.5 ) );
++    m_draft.hasStart = true;
++
++    if ( m_draft.kind == JumpskipOutro ) {
++        /* Near the end: use the file end, otherwise a 90 s window. */
++        if ( length - m_draft.start <= 100.0 )
++            m_draft.end = length;
++        else
++            m_draft.end = std::min( length, m_draft.start + 90.0 );
++        m_draft.hasEnd = true;
++    } else if ( m_draft.kind == JumpskipIntro ) {
++        m_draft.end = std::min( length, m_draft.start + 90.0 );
++        m_draft.hasEnd = true;
++    } else {
++        m_draft.hasEnd = false;
++        m_draft.end = 0.0;
++    }
++    emit changed();
++}
++
++void JumpskipEditor::setEnd( double seconds, double length )
++{
++    if ( !m_draft.hasStart )
++        return;
++    double end = std::max( 0.0, std::min( seconds, length ) );
++    if ( end <= m_draft.start + 0.5 )
++        return;
++    m_draft.end = end;
++    m_draft.hasEnd = true;
++    emit changed();
++}
++
++void JumpskipEditor::moveStart( double seconds, double length )
++{
++    if ( !m_draft.hasStart || length <= 0.0 )
++        return;
++    double limit = m_draft.hasEnd ? m_draft.end - 0.5 : length - 0.5;
++    m_draft.start = std::max( 0.0, std::min( seconds, limit ) );
++    emit changed();
++}
++
++void JumpskipEditor::moveEnd( double seconds, double length )
++{
++    if ( !m_draft.hasEnd || length <= 0.0 )
++        return;
++    m_draft.end = std::max( m_draft.start + 0.5, std::min( seconds, length ) );
++    emit changed();
++}
++
++void JumpskipEditor::clear()
++{
++    m_draft = JumpskipDraft();
++    emit changed();
++}
++
++bool JumpskipEditor::openPreciseDialog( QWidget *parent, double length )
++{
++    if ( length <= 0.0 )
++        return false;
++
++    QDialog dialog( parent );
++    dialog.setWindowTitle( QStringLiteral( "JumpSkip: Zeitpunkte" ) );
++
++    QVBoxLayout *layout = new QVBoxLayout( &dialog );
++    QFormLayout *form = new QFormLayout;
++
++    QComboBox *kind = new QComboBox( &dialog );
++    for ( int i = JumpskipIntro; i <= JumpskipPostCredits; ++i )
++        kind->addItem( QString::fromUtf8( kindLabel( i ) ), i );
++    kind->setCurrentIndex( m_draft.kind );
++
++    QDoubleSpinBox *start = new QDoubleSpinBox( &dialog );
++    start->setRange( 0.0, length );
++    start->setDecimals( 3 );
++    start->setSuffix( QStringLiteral( " s" ) );
++    start->setValue( m_draft.hasStart ? m_draft.start : 0.0 );
++
++    QDoubleSpinBox *end = new QDoubleSpinBox( &dialog );
++    end->setRange( 0.0, length );
++    end->setDecimals( 3 );
++    end->setSuffix( QStringLiteral( " s" ) );
++    end->setValue( m_draft.hasEnd ? m_draft.end
++                                  : std::min( length, ( m_draft.hasStart ? m_draft.start : 0.0 ) + 90.0 ) );
++
++    form->addRow( QStringLiteral( "Typ:" ), kind );
++    form->addRow( QStringLiteral( "Start:" ), start );
++    form->addRow( QStringLiteral( "Ende:" ), end );
++    layout->addLayout( form );
++
++    QLabel *hint = new QLabel(
++        QStringLiteral( "Start und Ende lassen sich auch direkt an den Griffen "
++                        "auf der Zeitleiste verschieben." ), &dialog );
++    hint->setWordWrap( true );
++    layout->addWidget( hint );
++
++    QDialogButtonBox *buttons =
++        new QDialogButtonBox( QDialogButtonBox::Save | QDialogButtonBox::Cancel, &dialog );
++    QObject::connect( buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept );
++    QObject::connect( buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject );
++    layout->addWidget( buttons );
++
++    if ( dialog.exec() != QDialog::Accepted )
++        return false;
++
++    if ( end->value() <= start->value() + 0.5 ) {
++        end->setValue( std::min( length, start->value() + 90.0 ) );
++    }
++
++    m_draft.kind = kind->currentData().toInt();
++    m_draft.start = start->value();
++    m_draft.end = end->value();
++    m_draft.hasStart = true;
++    m_draft.hasEnd = true;
++    emit changed();
++    return true;
++}
+--- /dev/null
++++ b/modules/gui/qt/util/jumpskipeditor.hpp
+@@ -0,0 +1,65 @@
++/*****************************************************************************
++ * jumpskipeditor.hpp : draft segment editor for the VLC 3 integration
++ *****************************************************************************
++ * Copyright (C) 2026 the vlc-jumpskip-native authors
++ *
++ * This program is free software; you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License as published by the Free
++ * Software Foundation; either version 2 of the License, or (at your option)
++ * any later version.
++ *****************************************************************************/
++
++#ifndef VLC_QT_JUMPSKIPEDITOR_HPP_
++#define VLC_QT_JUMPSKIPEDITOR_HPP_
++
++#include <QObject>
++
++/* Keep the values identical to js_segment_kind. */
++enum JumpskipKind {
++    JumpskipIntro = 0,
++    JumpskipRecap,
++    JumpskipOutro,
++    JumpskipPreview,
++    JumpskipPostCredits,
++};
++
++struct JumpskipDraft {
++    int    kind;
++    bool   hasStart;
++    bool   hasEnd;
++    double start;
++    double end;
++
++    JumpskipDraft() : kind( JumpskipIntro ), hasStart( false ), hasEnd( false ),
++                      start( 0.0 ), end( 0.0 ) {}
++};
++
++class QWidget;
++
++class JumpskipEditor : public QObject
++{
++    Q_OBJECT
++public:
++    explicit JumpskipEditor( QObject *parent = nullptr );
++
++    const JumpskipDraft &draft() const { return m_draft; }
++    void setKind( int kind );
++    void setStart( double seconds, double length );
++    void setEnd( double seconds, double length );
++    void moveStart( double seconds, double length );
++    void moveEnd( double seconds, double length );
++    void clear();
++
++    /* Precise seconds dialog; returns true when the draft changed. */
++    bool openPreciseDialog( QWidget *parent, double length );
++
++    static const char *kindLabel( int kind );
++
++signals:
++    void changed();
++
++private:
++    JumpskipDraft m_draft;
++};
 +
 +#endif

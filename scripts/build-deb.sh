@@ -84,7 +84,9 @@ fi
 PARENT=$(dirname -- "$SRC_DIR")
 (
     cd "$SRC_DIR"
-    dpkg-buildpackage -b -us -uc -j"$(nproc 2>/dev/null || echo 2)"
+    # VLC refuses to run its self-test as root; skip it unless overridden.
+    DEB_BUILD_OPTIONS="${DEB_BUILD_OPTIONS:-nocheck}" \
+        dpkg-buildpackage -b -us -uc -j"$(nproc 2>/dev/null || echo 2)"
 )
 
 echo

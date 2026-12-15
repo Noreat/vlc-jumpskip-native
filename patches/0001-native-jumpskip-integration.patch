@@ -168,29 +168,53 @@
  }
  
  SeekSlider::~SeekSlider()
-@@ -224,6 +305,21 @@
+@@ -224,6 +305,45 @@
      }
  
      inputLength = length;
 +
-+    if ( jumpskipAutoSkip && !isSliding && inputLength > 0 &&
-+         !jumpskipSegments.isEmpty() )
++    if ( jumpskipAutoSkip && !isSliding && inputLength > 0 )
 +    {
 +        double position = pos * inputLength;
++        bool handled = false;
 +        int index = jumpskipSegmentAt( position );
-+        if ( index < 0 )
-+            jumpskipLastSkipped = -1;
-+        else if ( index != jumpskipLastSkipped &&
-+                  jumpskipEnabledKinds.contains( jumpskipSegments.at( index ).kind ) )
++        if ( index >= 0 &&
++             jumpskipEnabledKinds.contains( jumpskipSegments.at( index ).kind ) )
 +        {
-+            jumpskipSkip( index );
-+            jumpskipLastSkipped = index;
++            if ( index != jumpskipLastSkipped ) {
++                jumpskipSkip( index );
++                jumpskipLastSkipped = index;
++            }
++            handled = true;
 +        }
++        if ( !handled && !jumpskipEditor->drafts().isEmpty() ) {
++            const QVector<JumpskipDraft> &drafts = jumpskipEditor->drafts();
++            for ( int i = drafts.size() - 1; i >= 0; --i ) {
++                const JumpskipDraft &draft = drafts.at( i );
++                if ( !draft.pending || !draft.hasStart || !draft.hasEnd )
++                    continue;
++                if ( position >= draft.start && position < draft.end &&
++                     jumpskipEnabledKinds.contains( jumpskipKindName( draft.kind ) ) ) {
++                    int token = 1000 + i;
++                    if ( token != jumpskipLastSkipped ) {
++                        jumpskipLastSkipped = token;
++                        input_thread_t *p_input = THEMIM->getInput();
++                        if ( p_input )
++                            var_SetInteger( p_input, "time",
++                                (int64_t)( draft.end * 1000000.0 ) );
++                    }
++                    handled = true;
++                    break;
++                }
++            }
++        }
++        if ( !handled )
++            jumpskipLastSkipped = -1;
 +    }
  }
  
  void SeekSlider::startSeekTimer()
-@@ -258,10 +354,533 @@
+@@ -258,10 +378,533 @@
          animLoading->stop();
          startAnimLoadingTimer->stop();
          mLoading = 0.0;
@@ -725,7 +749,7 @@
  }
  
  void SeekSlider::processReleasedButton()
-@@ -281,6 +900,12 @@
+@@ -281,6 +924,12 @@
  
  void SeekSlider::mouseReleaseEvent( QMouseEvent *event )
  {
@@ -738,7 +762,7 @@
      if ( event->button() != Qt::LeftButton && event->button() != Qt::MidButton )
      {
          QSlider::mouseReleaseEvent( event );
-@@ -292,6 +917,38 @@
+@@ -292,6 +941,38 @@
  
  void SeekSlider::mousePressEvent( QMouseEvent* event )
  {
@@ -777,7 +801,7 @@
      /* Right-click */
      if ( !isEnabled() ||
           ( event->button() != Qt::LeftButton && event->button() != Qt::MidButton )
-@@ -348,6 +1005,18 @@
+@@ -348,6 +1029,18 @@
  
  void SeekSlider::mouseMoveEvent( QMouseEvent *event )
  {
@@ -796,7 +820,7 @@
      if ( ! ( event->buttons() & ( Qt::LeftButton | Qt::MidButton ) ) )
      {
          /* Handle button release when mouserelease has been hijacked by popup */
-@@ -467,9 +1136,18 @@
+@@ -467,9 +1160,18 @@
              option.points << point.time;
          QPainter painter( this );
          style()->drawComplexControl( QStyle::CC_Slider, &option, &painter, this );

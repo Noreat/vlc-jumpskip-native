@@ -190,7 +190,7 @@
  }
  
  void SeekSlider::startSeekTimer()
-@@ -258,10 +354,530 @@
+@@ -258,10 +354,533 @@
          animLoading->stop();
          startAnimLoadingTimer->stop();
          mLoading = 0.0;
@@ -429,6 +429,7 @@
 +    QMenu menu( this );
 +    QAction *settingsAction = menu.addAction( tr( "JumpSkip-Einstellungen…" ) );
 +    QAction *mediaAction = menu.addAction( tr( "Medien-Daten bearbeiten…" ) );
++    QAction *logAction = menu.addAction( tr( "JumpSkip: Log anzeigen…" ) );
 +
 +    QHash<QAction *, QPair<int, int>> markerKinds;
 +    QList<QAction *> markerRemove;
@@ -528,6 +529,8 @@
 +            if ( !jumpskipUri.isEmpty() )
 +                jumpskipLoader->request( jumpskipUri, inputLength );
 +        }
++    } else if ( chosen == logAction ) {
++        jumpskipShowLog( this, jumpskipLoader );
 +    } else if ( chosen == mediaAction ) {
 +        jumpskipEditMedia( this, jumpskipLoader, jumpskipUri );
 +        if ( !jumpskipUri.isEmpty() )
@@ -722,7 +725,7 @@
  }
  
  void SeekSlider::processReleasedButton()
-@@ -281,6 +897,12 @@
+@@ -281,6 +900,12 @@
  
  void SeekSlider::mouseReleaseEvent( QMouseEvent *event )
  {
@@ -735,7 +738,7 @@
      if ( event->button() != Qt::LeftButton && event->button() != Qt::MidButton )
      {
          QSlider::mouseReleaseEvent( event );
-@@ -292,6 +914,38 @@
+@@ -292,6 +917,38 @@
  
  void SeekSlider::mousePressEvent( QMouseEvent* event )
  {
@@ -774,7 +777,7 @@
      /* Right-click */
      if ( !isEnabled() ||
           ( event->button() != Qt::LeftButton && event->button() != Qt::MidButton )
-@@ -348,6 +1002,18 @@
+@@ -348,6 +1005,18 @@
  
  void SeekSlider::mouseMoveEvent( QMouseEvent *event )
  {
@@ -793,7 +796,7 @@
      if ( ! ( event->buttons() & ( Qt::LeftButton | Qt::MidButton ) ) )
      {
          /* Handle button release when mouserelease has been hijacked by popup */
-@@ -467,9 +1133,18 @@
+@@ -467,9 +1136,18 @@
              option.points << point.time;
          QPainter painter( this );
          style()->drawComplexControl( QStyle::CC_Slider, &option, &painter, this );
@@ -899,7 +902,7 @@
      void sliderDragged( float );
 --- /dev/null
 +++ b/modules/gui/qt/util/jumpskip.cpp
-@@ -0,0 +1,855 @@
+@@ -0,0 +1,900 @@
 +/*****************************************************************************
 + * jumpskip.cpp : JumpSkip segment data for the Qt seek bar
 + *****************************************************************************
@@ -1109,6 +1112,25 @@
 +    else
 +        array.append( obj );
 +    jumpskipWriteArray( path, array );
++}
++
++
++static void jumpskipLogLine( const QString &line )
++{
++    QString path = jumpskipJsonPath( "jumpskip.log" );
++    if ( path.isEmpty() )
++        return;
++    QFile check( path );
++    if ( check.exists() && check.size() > 512 * 1024 ) {
++        QFile::remove( path + QLatin1String( ".1" ) );
++        QFile::rename( path, path + QLatin1String( ".1" ) );
++    }
++    QDir().mkpath( QFileInfo( path ).absolutePath() );
++    QFile file( path );
++    if ( !file.open( QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text ) )
++        return;
++    QTextStream stream( &file );
++    stream << QDateTime::currentDateTime().toString( Qt::ISODate ) << ' ' << line << '\n';
 +}
 +
 +static const char *jumpskipProviderKey( const js_provider_config *config,
@@ -1547,6 +1569,10 @@
 +        return false;
 +    }
 +
++    jumpskipLogLine( QStringLiteral( "submit uri=%1 kind=%2 start=%3 end=%4 duration=%5" )
++        .arg( uri ).arg( (int)kind ).arg( start, 0, 'f', 3 ).arg( end, 0, 'f', 3 )
++        .arg( media.duration, 0, 'f', 1 ) );
++
 +    static const char *const order[] = { "introdb", "theintrodb", "skipdb" };
 +    const bool isMovie = !media.is_tv;
 +    for ( size_t oi = 0; oi < sizeof( order ) / sizeof( order[0] ); ++oi )
@@ -1590,6 +1616,8 @@
 +                        : QStringLiteral( "failed" ) );
 +
 +        notes.append( provider + QStringLiteral( ": " ) + text );
++        jumpskipLogLine( QStringLiteral( "  provider=%1 status=%2 message=%3" )
++            .arg( provider ).arg( (long)result.http_status ).arg( text ) );
 +
 +        if ( rc == 0 )
 +            accepted = true;
@@ -1598,6 +1626,10 @@
 +    }
 +
 +    js_provider_list_free( &providers );
++
++    jumpskipLogLine( QStringLiteral( "submit result=%1 detail=%2" )
++        .arg( accepted ? QStringLiteral( "accepted" ) : QStringLiteral( "failed" ) )
++        .arg( message != NULL ? *message : QString() ) );
 +
 +    jumpskipUpdatePending( uri, media, kind, start, end,
 +                           lengthSeconds > 0 ? (double)lengthSeconds : 0.0,
@@ -1755,9 +1787,25 @@
 +        *message = QStringLiteral( "%1 gesendet, %2 fehlgeschlagen" ).arg( sent ).arg( failed );
 +    return failed == 0;
 +}
++
++
++QString JumpskipLoader::logPath() const
++{
++    return jumpskipJsonPath( "jumpskip.log" );
++}
++
++QString JumpskipLoader::readLog( int maxLines ) const
++{
++    QFile file( logPath() );
++    if ( !file.open( QIODevice::ReadOnly | QIODevice::Text ) )
++        return QStringLiteral( "Noch keine Logdatei vorhanden: %1" ).arg( logPath() );
++    const QStringList lines = QString::fromUtf8( file.readAll() ).split( QLatin1Char( '\n' ) );
++    const int from = qMax( 0, lines.size() - qMax( 1, maxLines ) );
++    return lines.mid( from ).join( QLatin1Char( '\n' ) );
++}
 --- /dev/null
 +++ b/modules/gui/qt/util/jumpskip.hpp
-@@ -0,0 +1,140 @@
+@@ -0,0 +1,143 @@
 +/*****************************************************************************
 + * jumpskip.hpp : JumpSkip segment data for the Qt seek bar
 + *****************************************************************************
@@ -1880,6 +1928,9 @@
 +    bool sendPending( QString *message );
 +    void pendingSegments( const QString &uri, double length,
 +                          JumpskipSegments *out ) const;
++
++    QString logPath() const;
++    QString readLog( int maxLines ) const;
 +
 +signals:
 +    void segmentsReady( const QString &uri, const JumpskipSegments &segments );
@@ -2742,7 +2793,7 @@
 +#endif
 --- /dev/null
 +++ b/modules/gui/qt/util/jumpskipmedia.cpp
-@@ -0,0 +1,106 @@
+@@ -0,0 +1,139 @@
 +/*****************************************************************************
 + * jumpskipmedia.cpp : manual media-data editor for the VLC 3 integration
 + *****************************************************************************
@@ -2770,6 +2821,9 @@
 +#include <QPushButton>
 +#include <QSpinBox>
 +#include <QVBoxLayout>
++#include <QPlainTextEdit>
++#include <QDir>
++#include <QFile>
 +
 +bool jumpskipEditMedia( QWidget *parent, JumpskipLoader *loader, const QString &uri )
 +{
@@ -2849,9 +2903,39 @@
 +                               yearBox->value(), seasonBox->value(), episodeBox->value() );
 +    return true;
 +}
++
++bool jumpskipShowLog( QWidget *parent, JumpskipLoader *loader )
++{
++    QDialog dialog( parent );
++    dialog.setWindowTitle( QStringLiteral( "JumpSkip: Log" ) );
++    dialog.resize( 760, 480 );
++
++    QVBoxLayout *layout = new QVBoxLayout( &dialog );
++    QLabel *pathLabel = new QLabel( loader->logPath(), &dialog );
++    pathLabel->setWordWrap( true );
++    pathLabel->setTextInteractionFlags( Qt::TextSelectableByMouse );
++    layout->addWidget( pathLabel );
++
++    QPlainTextEdit *view = new QPlainTextEdit( &dialog );
++    view->setReadOnly( true );
++    view->setPlainText( loader->readLog( 300 ) );
++    layout->addWidget( view );
++
++    QDialogButtonBox *buttons =
++        new QDialogButtonBox( QDialogButtonBox::Close, &dialog );
++    QPushButton *refresh = buttons->addButton( QStringLiteral( "Aktualisieren" ),
++                                               QDialogButtonBox::ActionRole );
++    QObject::connect( refresh, &QPushButton::clicked, &dialog,
++                      [view, loader]() { view->setPlainText( loader->readLog( 300 ) ); } );
++    QObject::connect( buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject );
++    layout->addWidget( buttons );
++
++    dialog.exec();
++    return true;
++}
 --- /dev/null
 +++ b/modules/gui/qt/util/jumpskipmedia.hpp
-@@ -0,0 +1,26 @@
+@@ -0,0 +1,29 @@
 +/*****************************************************************************
 + * jumpskipmedia.hpp : manual media-data editor for the VLC 3 integration
 + *****************************************************************************
@@ -2876,5 +2960,8 @@
 + * Cinemeta/TMDb. Saving stores an override used by later loads and submits.
 + */
 +bool jumpskipEditMedia( QWidget *parent, JumpskipLoader *loader, const QString &uri );
++
++/* Shows the JumpSkip log file (~/.cache/vlc-jumpskip/jumpskip.log). */
++bool jumpskipShowLog( QWidget *parent, JumpskipLoader *loader );
 +
 +#endif

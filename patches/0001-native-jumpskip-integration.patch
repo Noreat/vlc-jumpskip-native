@@ -190,7 +190,7 @@
  }
  
  void SeekSlider::startSeekTimer()
-@@ -258,10 +354,509 @@
+@@ -258,10 +354,530 @@
          animLoading->stop();
          startAnimLoadingTimer->stop();
          mLoading = 0.0;
@@ -198,6 +198,7 @@
 +        jumpskipSuggestions.clear();
 +        jumpskipUri.clear();
 +        jumpskipLastSkipped = -1;
++        jumpskipEditor->clearAll();
          repaint();
 +        return;
      }
@@ -213,11 +214,31 @@
 +    input_item_t *p_item = input_GetItem( p_input );
 +    char *psz_uri = p_item ? input_item_GetURI( p_item ) : NULL;
 +    if ( psz_uri && *psz_uri ) {
-+        jumpskipUri = QString::fromUtf8( psz_uri );
++        const QString uri = QString::fromUtf8( psz_uri );
++        if ( uri != jumpskipUri ) {
++            /*
++             * New media: drop segments, suggestions and editor markers of the
++             * previous input, otherwise stale outlines stay on the seek bar
++             * and prevent the new episode's pending markers from loading.
++             */
++            jumpskipSegments.clear();
++            jumpskipSuggestions.clear();
++            jumpskipLastSkipped = -1;
++            jumpskipEditor->clearAll();
++            jumpskipUri = uri;
++            repaint();
++        }
 +        /* vlc_tick_t (input_item_GetDuration) is microseconds; the C library
 +         * expects seconds. 0 means "length unknown". */
 +        jumpskipLoader->request( jumpskipUri,
 +                                 input_item_GetDuration( p_item ) / 1000000.0 );
++    } else if ( !jumpskipUri.isEmpty() ) {
++        jumpskipSegments.clear();
++        jumpskipSuggestions.clear();
++        jumpskipUri.clear();
++        jumpskipLastSkipped = -1;
++        jumpskipEditor->clearAll();
++        repaint();
 +    }
 +    free( psz_uri );
 +}
@@ -701,7 +722,7 @@
  }
  
  void SeekSlider::processReleasedButton()
-@@ -281,6 +876,12 @@
+@@ -281,6 +897,12 @@
  
  void SeekSlider::mouseReleaseEvent( QMouseEvent *event )
  {
@@ -714,7 +735,7 @@
      if ( event->button() != Qt::LeftButton && event->button() != Qt::MidButton )
      {
          QSlider::mouseReleaseEvent( event );
-@@ -292,6 +893,38 @@
+@@ -292,6 +914,38 @@
  
  void SeekSlider::mousePressEvent( QMouseEvent* event )
  {
@@ -753,7 +774,7 @@
      /* Right-click */
      if ( !isEnabled() ||
           ( event->button() != Qt::LeftButton && event->button() != Qt::MidButton )
-@@ -348,6 +981,18 @@
+@@ -348,6 +1002,18 @@
  
  void SeekSlider::mouseMoveEvent( QMouseEvent *event )
  {
@@ -772,7 +793,7 @@
      if ( ! ( event->buttons() & ( Qt::LeftButton | Qt::MidButton ) ) )
      {
          /* Handle button release when mouserelease has been hijacked by popup */
-@@ -467,9 +1112,18 @@
+@@ -467,9 +1133,18 @@
              option.points << point.time;
          QPainter painter( this );
          style()->drawComplexControl( QStyle::CC_Slider, &option, &painter, this );
@@ -2258,7 +2279,7 @@
 +#endif
 --- /dev/null
 +++ b/modules/gui/qt/util/jumpskipeditor.cpp
-@@ -0,0 +1,272 @@
+@@ -0,0 +1,377 @@
 +/*****************************************************************************
 + * jumpskipeditor.cpp : draft segment markers for the VLC 3 integration
 + *****************************************************************************
@@ -2279,9 +2300,11 @@
 +#include <QComboBox>
 +#include <QDialog>
 +#include <QDialogButtonBox>
-+#include <QDoubleSpinBox>
 +#include <QFormLayout>
 +#include <QLabel>
++#include <QLineEdit>
++#include <QPushButton>
++#include <QStringList>
 +#include <QVBoxLayout>
 +
 +#include <algorithm>
@@ -2466,6 +2489,79 @@
 +    emit changed();
 +}
 +
++static QString jumpskipFormatTime( double seconds )
++{
++    if ( !( seconds > 0.0 ) )
++        return QStringLiteral( "0:00" );
++
++    int minutes = int( seconds / 60.0 );
++    int millis = int( ( seconds - minutes * 60.0 ) * 1000.0 + 0.5 );
++    while ( millis >= 60000 )
++    {
++        minutes++;
++        millis -= 60000;
++    }
++    const int secs = millis / 1000;
++    const int frac = millis % 1000;
++
++    QString text = QStringLiteral( "%1:%2" )
++        .arg( minutes )
++        .arg( secs, 2, 10, QLatin1Char( '0' ) );
++    if ( frac != 0 )
++    {
++        QString fracText = QString::number( frac + 1000 ).mid( 1 );
++        while ( fracText.endsWith( QLatin1Char( '0' ) ) )
++            fracText.chop( 1 );
++        text += QLatin1Char( '.' ) + fracText;
++    }
++    return text;
++}
++
++/*
++ * Accepts "M:SS", "H:MM:SS" (fractional seconds allowed, comma or dot) and
++ * plain seconds. Returns false for empty, negative or malformed input.
++ */
++static bool jumpskipParseTime( const QString &text, double *result )
++{
++    if ( !result )
++        return false;
++
++    QString value = text.trimmed();
++    value.replace( QLatin1Char( ',' ), QLatin1Char( '.' ) );
++    if ( value.isEmpty() )
++        return false;
++
++    const QStringList parts = value.split( QLatin1Char( ':' ) );
++    if ( parts.isEmpty() || parts.size() > 3 )
++        return false;
++
++    double factor = 1.0;
++    double total = 0.0;
++    for ( int i = parts.size() - 1; i >= 0; --i )
++    {
++        const QString part = parts.at( i ).trimmed();
++        if ( part.isEmpty() )
++            return false;
++        bool ok = false;
++        const double number = part.toDouble( &ok );
++        if ( !ok || !( number >= 0.0 ) || number > 1e9 )
++            return false;
++        if ( i > 0 )
++        {
++            /* Seconds may carry a fraction; everything below the leading
++             * field must stay below 60 and minutes/hours are whole numbers. */
++            if ( number >= 60.0 )
++                return false;
++            if ( i < parts.size() - 1 && number != double( int( number ) ) )
++                return false;
++        }
++        total += number * factor;
++        factor *= 60.0;
++    }
++    *result = total;
++    return true;
++}
++
 +bool JumpskipEditor::openPreciseDialog( QWidget *parent, double length )
 +{
 +    if ( length <= 0.0 )
@@ -2486,45 +2582,75 @@
 +        kind->addItem( QString::fromUtf8( kindLabel( i ) ), i );
 +    kind->setCurrentIndex( draft.kind );
 +
-+    QDoubleSpinBox *start = new QDoubleSpinBox( &dialog );
-+    start->setRange( 0.0, length );
-+    start->setDecimals( 3 );
-+    start->setSuffix( QStringLiteral( " s" ) );
-+    start->setValue( draft.hasStart ? draft.start : 0.0 );
++    QLineEdit *start = new QLineEdit( &dialog );
++    start->setPlaceholderText( QStringLiteral( "M:SS" ) );
++    start->setText( jumpskipFormatTime( draft.hasStart ? draft.start : 0.0 ) );
 +
-+    QDoubleSpinBox *end = new QDoubleSpinBox( &dialog );
-+    end->setRange( 0.0, length );
-+    end->setDecimals( 3 );
-+    end->setSuffix( QStringLiteral( " s" ) );
-+    end->setValue( draft.hasEnd ? draft.end
-+                                : std::min( length, ( draft.hasStart ? draft.start : 0.0 ) + 90.0 ) );
++    QLineEdit *end = new QLineEdit( &dialog );
++    end->setPlaceholderText( QStringLiteral( "M:SS" ) );
++    end->setText( jumpskipFormatTime( draft.hasEnd ? draft.end
++        : std::min( length, ( draft.hasStart ? draft.start : 0.0 ) + 90.0 ) ) );
 +
 +    form->addRow( QStringLiteral( "Typ:" ), kind );
-+    form->addRow( QStringLiteral( "Start:" ), start );
-+    form->addRow( QStringLiteral( "Ende:" ), end );
++    form->addRow( QStringLiteral( "Start (M:SS):" ), start );
++    form->addRow( QStringLiteral( "Ende (M:SS):" ), end );
 +    layout->addLayout( form );
 +
++    QLabel *error = new QLabel( &dialog );
++    error->setWordWrap( true );
++    error->setStyleSheet( QStringLiteral( "color: #c04040;" ) );
++    layout->addWidget( error );
++
 +    QLabel *hint = new QLabel(
-+        QStringLiteral( "Start und Ende lassen sich auch direkt an den Griffen "
-+                        "auf der Zeitleiste verschieben." ), &dialog );
++        QStringLiteral( "Zeiten als Minuten:Sekunden (z. B. 1:35) oder in Sekunden "
++                        "(z. B. 95). Start und Ende lassen sich auch direkt an den "
++                        "Griffen auf der Zeitleiste verschieben." ), &dialog );
 +    hint->setWordWrap( true );
 +    layout->addWidget( hint );
 +
 +    QDialogButtonBox *buttons =
 +        new QDialogButtonBox( QDialogButtonBox::Save | QDialogButtonBox::Cancel, &dialog );
++    QPushButton *saveButton = buttons->button( QDialogButtonBox::Save );
 +    QObject::connect( buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept );
 +    QObject::connect( buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject );
 +    layout->addWidget( buttons );
 +
++    auto validate = [&]() {
++        double startValue = 0.0;
++        double endValue = 0.0;
++        const bool startOk = jumpskipParseTime( start->text(), &startValue );
++        const bool endOk = jumpskipParseTime( end->text(), &endValue );
++        if ( !startOk )
++            error->setText( QStringLiteral( "Startzeit bitte als M:SS oder in Sekunden eingeben." ) );
++        else if ( !endOk )
++            error->setText( QStringLiteral( "Endzeit bitte als M:SS oder in Sekunden eingeben." ) );
++        else
++            error->clear();
++        saveButton->setEnabled( startOk && endOk );
++    };
++    QObject::connect( start, &QLineEdit::textChanged, &dialog,
++                      [&validate]( const QString & ) { validate(); } );
++    QObject::connect( end, &QLineEdit::textChanged, &dialog,
++                      [&validate]( const QString & ) { validate(); } );
++    validate();
++
 +    if ( dialog.exec() != QDialog::Accepted )
 +        return false;
 +
-+    if ( end->value() <= start->value() + 0.5 )
-+        end->setValue( std::min( length, start->value() + 90.0 ) );
++    double startValue = 0.0;
++    double endValue = 0.0;
++    if ( !jumpskipParseTime( start->text(), &startValue ) ||
++         !jumpskipParseTime( end->text(), &endValue ) )
++        return false;
++
++    startValue = qBound( 0.0, startValue, length );
++    endValue = qBound( 0.0, endValue, length );
++    if ( endValue <= startValue + 0.5 )
++        endValue = std::min( length, startValue + 90.0 );
 +
 +    draft.kind = kind->currentData().toInt();
-+    draft.start = start->value();
-+    draft.end = end->value();
++    draft.start = startValue;
++    draft.end = endValue;
 +    draft.hasStart = true;
 +    draft.hasEnd = true;
 +    draft.pending = false;

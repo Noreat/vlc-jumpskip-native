@@ -150,11 +150,17 @@ as usual. Suggestions never skip automatically.
   it to change the type, submit it, remove it (and remove all when there are
   several).
 - Failed submissions are kept in `~/.cache/vlc-jumpskip/pending.json` and
-  shown as a solid coloured bar with a white dashed outline. The context menu
-  offers "Ausstehende Meldungen senden (N)".
+  shown as a solid coloured bar with a white dashed outline. They are loaded
+  as soon as the file starts and are skipped like cached segments: by
+  "Aktuelles Segment überspringen" and automatically when "Automatisch
+  überspringen" is enabled for their type (the toggle is persisted in
+  `config.ini`). The context menu offers "Ausstehende Meldungen senden (N)".
 - "Medien-Daten bearbeiten…" lets you correct title, IMDb id, year, season and
   episode; "Automatisch ergänzen" resolves through Cinemeta/TMDb. Saved
   overrides apply to later loads and submissions.
+- `file://` URIs are percent-decoded before parsing (`%20` etc.), and only the
+  cleaned series/movie name is used for title resolution and submissions -
+  the raw file name (release tags, parentheses, encoding) is never sent.
 
 ## Settings
 

@@ -168,7 +168,7 @@
  }
  
  SeekSlider::~SeekSlider()
-@@ -224,6 +305,45 @@
+@@ -224,6 +305,38 @@
      }
  
      inputLength = length;
@@ -188,23 +188,16 @@
 +            handled = true;
 +        }
 +        if ( !handled && !jumpskipEditor->drafts().isEmpty() ) {
-+            const QVector<JumpskipDraft> &drafts = jumpskipEditor->drafts();
-+            for ( int i = drafts.size() - 1; i >= 0; --i ) {
-+                const JumpskipDraft &draft = drafts.at( i );
-+                if ( !draft.pending || !draft.hasStart || !draft.hasEnd )
-+                    continue;
-+                if ( position >= draft.start && position < draft.end &&
-+                     jumpskipEnabledKinds.contains( jumpskipKindName( draft.kind ) ) ) {
-+                    int token = 1000 + i;
++            int draftIndex = jumpskipDraftAtSeconds( position, true );
++            if ( draftIndex >= 0 ) {
++                const JumpskipDraft &draft = jumpskipEditor->drafts().at( draftIndex );
++                if ( jumpskipEnabledKinds.contains( jumpskipKindName( draft.kind ) ) ) {
++                    int token = 1000 + draftIndex;
 +                    if ( token != jumpskipLastSkipped ) {
 +                        jumpskipLastSkipped = token;
-+                        input_thread_t *p_input = THEMIM->getInput();
-+                        if ( p_input )
-+                            var_SetInteger( p_input, "time",
-+                                (int64_t)( draft.end * 1000000.0 ) );
++                        jumpskipSkipDraft( draftIndex );
 +                    }
 +                    handled = true;
-+                    break;
 +                }
 +            }
 +        }
@@ -214,7 +207,7 @@
  }
  
  void SeekSlider::startSeekTimer()
-@@ -258,10 +378,533 @@
+@@ -258,10 +371,566 @@
          animLoading->stop();
          startAnimLoadingTimer->stop();
          mLoading = 0.0;
@@ -250,6 +243,9 @@
 +            jumpskipLastSkipped = -1;
 +            jumpskipEditor->clearAll();
 +            jumpskipUri = uri;
++            /* Pending markers must be available even before the loader
++             * returns (or when no provider/cache lookup happens at all). */
++            jumpskipReloadPending( input_item_GetDuration( p_item ) / 1000000.0 );
 +            repaint();
 +        }
 +        /* vlc_tick_t (input_item_GetDuration) is microseconds; the C library
@@ -399,16 +395,17 @@
 +    if ( uri != jumpskipUri )
 +        return;
 +    setJumpskipSegments( segments );
-+    jumpskipReloadPending();
++    jumpskipReloadPending( inputLength );
 +    update();
 +}
 +
-+void SeekSlider::jumpskipReloadPending()
++void SeekSlider::jumpskipReloadPending( double length )
 +{
 +    if ( jumpskipUri.isEmpty() || jumpskipEditor->count() > 0 )
 +        return;
++    const double total = length > 0.0 ? length : inputLength;
 +    JumpskipSegments pending;
-+    jumpskipLoader->pendingSegments( jumpskipUri, inputLength, &pending );
++    jumpskipLoader->pendingSegments( jumpskipUri, total, &pending );
 +    for ( int i = 0; i < pending.size(); ++i ) {
 +        const JumpskipSegment &segment = pending.at( i );
 +        int kind = JumpskipIntro;
@@ -422,6 +419,30 @@
 +            kind = JumpskipPostCredits;
 +        jumpskipEditor->adopt( kind, segment.start, segment.end, true );
 +    }
++}
++
++int SeekSlider::jumpskipDraftAtSeconds( double seconds, bool pendingOnly ) const
++{
++    const QVector<JumpskipDraft> &drafts = jumpskipEditor->drafts();
++    for ( int i = drafts.size() - 1; i >= 0; --i ) {
++        const JumpskipDraft &draft = drafts.at( i );
++        if ( !draft.hasStart || !draft.hasEnd )
++            continue;
++        if ( pendingOnly && !draft.pending )
++            continue;
++        if ( seconds >= draft.start && seconds < draft.end )
++            return i;
++    }
++    return -1;
++}
++
++void SeekSlider::jumpskipSkipDraft( int index )
++{
++    const JumpskipDraft *draft = jumpskipEditor->at( index );
++    input_thread_t *p_input = THEMIM->getInput();
++    if ( !draft || !p_input )
++        return;
++    var_SetInteger( p_input, "time", (int64_t)( draft->end * 1000000.0 ) );
 +}
 +
 +int SeekSlider::jumpskipDraftAtX( int x ) const
@@ -446,6 +467,7 @@
 +    input_thread_t *p_input = THEMIM->getInput();
 +    int64_t time = p_input ? var_GetInteger( p_input, "time" ) : 0;
 +    int index = jumpskipSegmentAt( time / 1000000.0 );
++    int draftIndex = jumpskipDraftAtSeconds( time / 1000000.0, false );
 +    int hovered = jumpskipDraftAtX( event->pos().x() );
 +    const int activeIndex = jumpskipEditor->activeIndex();
 +    const JumpskipDraft *active = jumpskipEditor->at( activeIndex );
@@ -534,10 +556,10 @@
 +    hint->setEnabled( false );
 +
 +    menu.addSeparator();
-+    QAction *skipAction = menu.addAction( index >= 0
++    QAction *skipAction = menu.addAction( ( index >= 0 || draftIndex >= 0 )
 +        ? tr( "Aktuelles Segment überspringen" )
 +        : tr( "Kein Segment an dieser Position" ) );
-+    skipAction->setEnabled( index >= 0 );
++    skipAction->setEnabled( index >= 0 || draftIndex >= 0 );
 +    QAction *autoAction = menu.addAction( tr( "Automatisch überspringen" ) );
 +    autoAction->setCheckable( true );
 +    autoAction->setChecked( jumpskipAutoSkip );
@@ -608,11 +630,15 @@
 +        else
 +            msg_Warn( p_intf, "JumpSkip: ausstehende Meldungen fehlgeschlagen: %s", qtu( message ) );
 +        jumpskipEditor->clearAll();
-+        jumpskipReloadPending();
++        jumpskipReloadPending( inputLength );
 +    } else if ( chosen == skipAction ) {
-+        jumpskipSkip( index );
++        if ( index >= 0 )
++            jumpskipSkip( index );
++        else if ( draftIndex >= 0 )
++            jumpskipSkipDraft( draftIndex );
 +    } else if ( chosen == autoAction ) {
 +        jumpskipAutoSkip = autoAction->isChecked();
++        jumpskipSaveAutoSkip( jumpskipAutoSkip );
 +    } else if ( chosen == reloadAction && !jumpskipUri.isEmpty() ) {
 +        jumpskipLoader->request( jumpskipUri, inputLength );
 +    }
@@ -749,7 +775,7 @@
  }
  
  void SeekSlider::processReleasedButton()
-@@ -281,6 +924,12 @@
+@@ -281,6 +950,12 @@
  
  void SeekSlider::mouseReleaseEvent( QMouseEvent *event )
  {
@@ -762,7 +788,7 @@
      if ( event->button() != Qt::LeftButton && event->button() != Qt::MidButton )
      {
          QSlider::mouseReleaseEvent( event );
-@@ -292,6 +941,38 @@
+@@ -292,6 +967,38 @@
  
  void SeekSlider::mousePressEvent( QMouseEvent* event )
  {
@@ -801,7 +827,7 @@
      /* Right-click */
      if ( !isEnabled() ||
           ( event->button() != Qt::LeftButton && event->button() != Qt::MidButton )
-@@ -348,6 +1029,18 @@
+@@ -348,6 +1055,18 @@
  
  void SeekSlider::mouseMoveEvent( QMouseEvent *event )
  {
@@ -820,7 +846,7 @@
      if ( ! ( event->buttons() & ( Qt::LeftButton | Qt::MidButton ) ) )
      {
          /* Handle button release when mouserelease has been hijacked by popup */
-@@ -467,9 +1160,18 @@
+@@ -467,9 +1186,18 @@
              option.points << point.time;
          QPainter painter( this );
          style()->drawComplexControl( QStyle::CC_Slider, &option, &painter, this );
@@ -876,7 +902,7 @@
      void paintEvent(QPaintEvent *ev) Q_DECL_OVERRIDE;
  
      bool eventFilter( QObject *obj, QEvent *event ) Q_DECL_OVERRIDE;
-@@ -117,6 +123,37 @@
+@@ -117,6 +123,39 @@
      QTimer *hideHandleTimer;
      QTimer *startAnimLoadingTimer;
  
@@ -900,8 +926,10 @@
 +    void jumpskipMoveStart( double delta );
 +    void jumpskipMoveEnd( double delta );
 +    void jumpskipSubmit();
-+    void jumpskipReloadPending();
++    void jumpskipReloadPending( double length = 0.0 );
 +    int jumpskipDraftAtX( int x ) const;
++    int jumpskipDraftAtSeconds( double seconds, bool pendingOnly ) const;
++    void jumpskipSkipDraft( int index );
 +    void jumpskipPaintSuggestions( QPainter &painter );
 +    void jumpskipPaintDraft( QPainter &painter );
 +
@@ -914,7 +942,7 @@
  public slots:
      void setPosition( float, int64_t, int );
      void setSeekable( bool b ) { b_seekable = b ; }
-@@ -128,6 +165,9 @@
+@@ -128,6 +167,9 @@
      void updatePos();
      void inputUpdated( bool );
      void startAnimLoading();
@@ -926,7 +954,7 @@
      void sliderDragged( float );
 --- /dev/null
 +++ b/modules/gui/qt/util/jumpskip.cpp
-@@ -0,0 +1,900 @@
+@@ -0,0 +1,926 @@
 +/*****************************************************************************
 + * jumpskip.cpp : JumpSkip segment data for the Qt seek bar
 + *****************************************************************************
@@ -1089,6 +1117,23 @@
 +    }
 +}
 +
++/*
++ * Sends only the series/movie name derived from the file name, never the raw
++ * file name with release tags or percent escapes.
++ */
++static void jumpskipCleanMediaTitle( js_media &media )
++{
++    if ( media.title == NULL || media.title[0] == '\0' )
++        return;
++    char *clean = js_title_clean( media.title );
++    if ( clean != NULL && clean[0] != '\0' ) {
++        free( media.title );
++        media.title = clean;
++    } else {
++        free( clean );
++    }
++}
++
 +static void jumpskipUpdatePending( const QString &uri, const js_media &media,
 +                                   js_segment_kind kind, double start, double end,
 +                                   double duration, bool accepted,
@@ -1118,7 +1163,12 @@
 +    if ( found < 0 )
 +        obj.insert( QStringLiteral( "created_at" ), QDateTime::currentSecsSinceEpoch() );
 +    obj.insert( QStringLiteral( "uri" ), uri );
-+    obj.insert( QStringLiteral( "title" ), media.title ? QString::fromUtf8( media.title ) : QString() );
++    {
++        char *clean = js_title_clean( media.title );
++        obj.insert( QStringLiteral( "title" ),
++                    clean ? QString::fromUtf8( clean ) : QString() );
++        free( clean );
++    }
 +    obj.insert( QStringLiteral( "imdb" ), media.imdb ? QString::fromUtf8( media.imdb ) : QString() );
 +    obj.insert( QStringLiteral( "year" ), media.year );
 +    obj.insert( QStringLiteral( "season" ), media.season );
@@ -1570,6 +1620,7 @@
 +    }
 +    media.duration = lengthSeconds > 0 ? lengthSeconds : 0.0;
 +    jumpskipApplyOverride( media, uri );
++    jumpskipCleanMediaTitle( media );
 +
 +    if ( media.imdb == NULL || media.imdb[0] == '\0' )
 +    {
@@ -1687,8 +1738,10 @@
 +    js_media media;
 +    js_media_init( &media );
 +    const QByteArray path = uri.toUtf8();
-+    if ( !uri.isEmpty() && js_identify_path( path.constData(), NULL, &media ) == 0 )
++    if ( !uri.isEmpty() && js_identify_path( path.constData(), NULL, &media ) == 0 ) {
 +        jumpskipApplyOverride( media, uri );
++        jumpskipCleanMediaTitle( media );
++    }
 +    if ( title )  *title  = media.title ? QString::fromUtf8( media.title ) : QString();
 +    if ( imdb )   *imdb   = media.imdb ? QString::fromUtf8( media.imdb ) : QString();
 +    if ( year )   *year   = media.year;
@@ -1735,6 +1788,7 @@
 +        media.title = js_strdup( title->toUtf8().constData() );
 +    }
 +    jumpskipApplyOverride( media, uri );
++    jumpskipCleanMediaTitle( media );
 +    if ( ok && ( media.imdb == NULL || media.imdb[0] == '\0' ) ) {
 +        js_resolve_config resolver;
 +        js_resolve_config_init( &resolver );
@@ -1975,7 +2029,7 @@
 +#endif
 --- /dev/null
 +++ b/modules/gui/qt/util/jumpskip_settings.cpp
-@@ -0,0 +1,332 @@
+@@ -0,0 +1,339 @@
 +/*****************************************************************************
 + * jumpskip_settings.cpp : JumpSkip configuration dialog
 + *****************************************************************************
@@ -2189,6 +2243,13 @@
 +    return result;
 +}
 +
++void jumpskipSaveAutoSkip( bool enabled )
++{
++    Settings settings = loadSettings();
++    settings.skipAuto = enabled;
++    saveSettings( settings );
++}
++
 +bool jumpskipShowSettings( QWidget *parent )
 +{
 +    Settings settings = loadSettings();
@@ -2310,7 +2371,7 @@
 +}
 --- /dev/null
 +++ b/modules/gui/qt/util/jumpskip_settings.hpp
-@@ -0,0 +1,41 @@
+@@ -0,0 +1,44 @@
 +/*****************************************************************************
 + * jumpskip_settings.hpp : JumpSkip configuration dialog
 + *****************************************************************************
@@ -2343,6 +2404,9 @@
 +
 +/* Reads [skip] auto_skip/types from the config file. */
 +JumpskipSkipSettings jumpskipLoadSkipSettings();
++
++/* Persists the context-menu auto-skip toggle without touching other keys. */
++void jumpskipSaveAutoSkip( bool enabled );
 +
 +/*
 + * Shows the JumpSkip settings dialog (API keys, provider priorities, cache
